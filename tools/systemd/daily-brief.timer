@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the daily brief on weekdays at 09:00 local time
+
+[Timer]
+# Set your own time zone, e.g. "Mon..Fri 09:00 Europe/London"; without one, the machine's local time is used.
+OnCalendar=Mon..Fri 09:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,217 @@
+#!/usr/bin/python3 -I
+"""sftp-activity: who used our SFTP server(s), from what, and what they did. Read-only.
+
+  sftp-activity <env>                     # all users, last 7 days (counts only)
+  sftp-activity <env> --since 24h         # window (m/h/d)
+  sftp-activity <env> --user devtest      # one user
+  sftp-activity <env> --files             # also list file actions (time, action, path, bytes)
+  sftp-activity <env> --json
+
+Reads the Transfer Family structured log group of each of our SFTP servers (Name tag containing NAME_FILTER;
+--server <id> to pick one) with CloudWatch Logs Insights. Per user: logins (last seen), source IPs,
+SSH clients, uploads / downloads (files and bytes), deletes / renames / mkdirs, errors, auth failures.
+
+File paths can hold personal data in preprod/prod: --files output there is for your terminal only;
+don't paste it into tickets, chats or AI tools. Default output has counts only, no paths.
+Exit: 0 activity found and no errors, 1 nothing in window, 2 errors or auth failures seen.
+"""
+import argparse
+import collections
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+LIMIT = 10000  # Logs Insights maximum rows per query
+FIELDS = ["activity-type", "user", "source-ip", "client", "session-id", "mode", "path", "bytes-in",
+          "bytes-out", "message", "operation", "method", "new-path"]
+
+
+def parse_since(s):
+    m = re.fullmatch(r"(\d+)([mhd])", s)
+    if not m:
+        sys.exit("--since: use like 30m, 24h, 7d")
+    n, u = int(m[1]), m[2]
+    return dt.timedelta(minutes=n) if u == "m" else dt.timedelta(hours=n) if u == "h" else dt.timedelta(days=n)
+
+
+def lt(ts):
+    return ts.astimezone(cfg.tz).strftime("%d %b %H:%M")
+
+
+def human(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+
+
+def servers(transfer, only):
+    out = []
+    for p in transfer.get_paginator("list_servers").paginate():
+        for s in p["Servers"]:
+            if only and s["ServerId"] != only:
+                continue
+            d = transfer.describe_server(ServerId=s["ServerId"])["Server"]
+            name = next((t["Value"] for t in d.get("Tags", []) if t["Key"] == "Name"), s["ServerId"])
+            if not only and cfg.name_filter not in name.lower():
+                continue
+            groups = [a.split(":log-group:", 1)[1].removesuffix(":*") for a in d.get("StructuredLogDestinations", [])]
+            out.append({"id": s["ServerId"], "name": name, "state": d["State"], "groups": groups})
+    return out
+
+
+def insights(logs, group, start, end, query):
+    qid = logs.start_query(logGroupName=group, startTime=int(start.timestamp()), endTime=int(end.timestamp()),
+                           queryString=query, limit=LIMIT)["queryId"]
+    for _ in range(120):
+        r = logs.get_query_results(queryId=qid)
+        if r["status"] in ("Complete", "Failed", "Cancelled", "Timeout"):
+            break
+        time.sleep(1)
+    if r["status"] != "Complete":
+        raise RuntimeError(f"Logs Insights query {r['status']}")
+    return [{f["field"]: f["value"] for f in row} for row in r["results"]]
+
+
+def analyse(rows, user_filter):
+    sess_user = {}
+    for r in rows:
+        if r.get("activity-type") == "CONNECTED" and r.get("session-id"):
+            sess_user[r["session-id"]] = r.get("user")
+    U = collections.defaultdict(lambda: {"logins": 0, "last": None, "ips": collections.Counter(), "clients": collections.Counter(),
+                                         "up": 0, "up_b": 0, "down": 0, "down_b": 0, "delete": 0, "rename": 0, "mkdir": 0,
+                                         "errors": 0, "auth_fail": 0, "files": [], "error_msgs": collections.Counter()})
+    for r in rows:
+        at = r.get("activity-type", "")
+        stream = r.get("@logStream", "")
+        user = r.get("user") or sess_user.get(r.get("session-id")) or (stream.split("/", 1)[1] if "/" in stream else "?")
+        if user_filter and user != user_filter:
+            continue
+        ts = dt.datetime.strptime(r["@timestamp"], "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=dt.timezone.utc)
+        u = U[user]
+        u["last"] = max(u["last"], ts) if u["last"] else ts
+        if at == "CONNECTED":
+            u["logins"] += 1
+            u["ips"][r.get("source-ip", "?")] += 1
+            u["clients"][r.get("client", "?")] += 1
+        elif at == "AUTH_FAILURE":
+            u["auth_fail"] += 1
+            u["ips"][r.get("source-ip", "?")] += 0  # show the source even if it never logged in
+            u["error_msgs"][f"auth failure ({r.get('method', '?')}): {r.get('message', '')[:80]}"] += 1
+        elif at in ("CLOSE", "PARTIAL_CLOSE"):
+            bi, bo = int(r.get("bytes-in") or 0), int(r.get("bytes-out") or 0)
+            if bi:
+                u["up"] += 1; u["up_b"] += bi
+                u["files"].append((ts, "upload", r.get("path", ""), bi))
+            elif bo:
+                u["down"] += 1; u["down_b"] += bo
+                u["files"].append((ts, "download", r.get("path", ""), bo))
+        elif at in ("DELETE", "RENAME", "MKDIR", "RMDIR"):
+            key = {"DELETE": "delete", "RENAME": "rename", "MKDIR": "mkdir", "RMDIR": "delete"}[at]
+            u[key] += 1
+            p = r.get("path", "") + (f" -> {r['new-path']}" if r.get("new-path") else "")
+            u["files"].append((ts, at.lower(), p, None))
+        elif at == "ERROR":
+            u["errors"] += 1
+            u["error_msgs"][f"{r.get('operation') or '-'}: {r.get('message', '')[:80]}"] += 1
+            u["files"].append((ts, "ERROR " + r.get("operation", ""), r.get("path", ""), None))
+    return U
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("env")
+    ap.add_argument("--since", default="7d")
+    ap.add_argument("--user")
+    ap.add_argument("--server", help="server id, if not ours by Name tag")
+    ap.add_argument("--files", action="store_true", help="list file actions with paths")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    env = cfg.check_env(a.env)
+    end = dt.datetime.now(dt.timezone.utc)
+    start = end - parse_since(a.since)
+    try:
+        s = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region)
+        transfer, logs = s.client("transfer"), s.client("logs")
+        srvs = servers(transfer, a.server)
+    except (BotoCoreError, ClientError) as e:
+        sys.exit(f"{env}: {e}")
+    if not srvs:
+        print(f"{env}: no SFTP server matching '{cfg.name_filter}' (use --server <id>)")
+        return 1
+    fields = ", ".join(f"`{f}`" for f in FIELDS)
+    query = f"fields @timestamp, @logStream, {fields} | filter `activity-type` != 'DISCONNECTED' | sort @timestamp asc"
+    result, rc = [], 1
+    for sv in srvs:
+        rows = []
+        for g in sv["groups"]:
+            try:
+                rows += insights(logs, g, start, end, query)
+            except (ClientError, RuntimeError) as e:
+                print(f"{C['warn']}! {g}: {e}{C['0']}", file=sys.stderr)
+        users = analyse(rows, a.user)
+        truncated = len(rows) >= LIMIT * len(sv["groups"])
+        result.append((sv, users, len(rows), truncated))
+        if users:
+            rc = max(rc if rc != 1 else 0, 2 if any(u["errors"] or u["auth_fail"] for u in users.values()) else 0)
+
+    if a.json:
+        def ser(u):
+            d = {k: v for k, v in u.items() if k not in ("files",)}
+            d["last"] = u["last"].isoformat() if u["last"] else None
+            d["ips"], d["clients"], d["error_msgs"] = dict(u["ips"]), dict(u["clients"]), dict(u["error_msgs"])
+            if a.files:
+                d["files"] = [(t.isoformat(), act, p, b) for t, act, p, b in u["files"]]
+            return d
+        print(json.dumps([{"server": sv, "events": n, "truncated": tr, "users": {k: ser(v) for k, v in us.items()}}
+                          for sv, us, n, tr in result], indent=1))
+        return rc
+
+    for sv, users, n, tr in result:
+        print(f"{C['b']}{env} · {sv['name']}{C['0']} ({sv['id']}, {sv['state']})  {C['dim']}{lt(start)} – {lt(end)} {cfg.tzlabel}, "
+              f"{n} events{' — TRUNCATED at query limit, use a shorter --since' if tr else ''}{C['0']}")
+        if not sv["groups"]:
+            print(f"  {C['warn']}! no structured log group configured{C['0']}")
+        if not users:
+            print(f"  {C['dim']}no activity{' for ' + a.user if a.user else ''}{C['0']}")
+        for name in sorted(users, key=lambda k: users[k]["last"] or start, reverse=True):
+            u = users[name]
+            flag = C["bad"] + "✗" if u["errors"] or u["auth_fail"] else C["ok"] + "✓"
+            print(f"  {flag} {C['b']}{name}{C['0']}  logins {u['logins']}, last seen {lt(u['last'])}")
+            if u["ips"]:
+                print(f"      from     " + ", ".join(f"{ip} ×{c}" for ip, c in u["ips"].most_common(6)))
+            if u["clients"]:
+                print(f"      clients  " + ", ".join(f"{cl} ×{c}" for cl, c in u["clients"].most_common(4)))
+            print(f"      files    up {u['up']} ({human(u['up_b'])}), down {u['down']} ({human(u['down_b'])}), "
+                  f"delete {u['delete']}, rename {u['rename']}, mkdir {u['mkdir']}")
+            if u["errors"] or u["auth_fail"]:
+                print(f"      {C['bad']}problems errors {u['errors']}, auth failures {u['auth_fail']}{C['0']}")
+                for m, c in u["error_msgs"].most_common(4):
+                    print(f"        {C['dim']}×{c} {m}{C['0']}")
+            if a.files:
+                for t, act, p, b in u["files"]:
+                    print(f"        {C['dim']}{lt(t)}  {act:<9} {p}{'  ' + human(b) if b else ''}{C['0']}")
+    return rc
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

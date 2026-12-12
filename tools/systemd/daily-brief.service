@@ -1,0 +1,6 @@
+[Unit]
+Description=Daily brief (read-only AWS + git check)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/daily-brief-save

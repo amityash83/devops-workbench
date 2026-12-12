@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# plan-service: terraform plan for one ECS service stack, with the image tag
+# that is running now, so the plan shows only the infrastructure change.
+#
+#   plan-service <env> <service>               # plan with the live tag
+#   plan-service <env> <service> --tag 94      # plan with another tag (a deploy)
+#   plan-service <env> <service> --full        # also print the whole plan
+#
+#   env: one of ENVS in the workbench config (dev | staging | preprod | prod)
+#
+# Saves the plan to ~/.cache/plan-service/ (outside the repo: plans can hold secret
+# values) and prints the command that applies EXACTLY that plan.
+# Warns when the task definition would be replaced: with the live tag that means
+# something else changed (or someone deployed meanwhile).
+# Needs: aws, terraform, GitHub SSH access (pinned modules are fetched over SSH).
+# Repo: $INFRA_REPO, else the git repo you're in, else IAC_REPO from the config.
+# Naming (profile, cluster, stack folders, region) comes from ~/.config/workbench/config.env.
+set -euo pipefail
+umask 077   # plan files can hold secret values
+
+usage() { sed -n '2,18p' "$(readlink -f "$0")" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+case "${1:-}" in -h|--help|help) usage 0 ;; esac
+[ $# -ge 2 ] || usage 2
+. "$(dirname "$(readlink -f "$0")")/_cfg.sh"
+ENV=$1 SVC=$2; shift 2
+TAG="" FULL=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tag) TAG="${2:?--tag needs a value}"; shift ;;
+    --full) FULL=1 ;;
+    -h|--help) usage ;;
+    *) echo "unknown option: $1" >&2; usage 2 ;;
+  esac
+  shift
+done
+
+cfg_env_ok "$ENV"
+BASE=$(cfg_env LIVE_DIR "$ENV")
+
+REPO=${INFRA_REPO:-$(git rev-parse --show-toplevel 2>/dev/null || true)}
+[ -n "$REPO" ] && [ -d "$REPO/$BASE" ] || REPO=$(cfg_path "$IAC_REPO")
+DIR=$REPO/$BASE/ecs-services/$SVC
+[ -d "$DIR" ] || { echo "no stack: $DIR" >&2; exit 1; }
+
+export AWS_PROFILE=$(cfg_pat AWS_PROFILE_PATTERN "$ENV") AWS_REGION=$AWS_REGION
+# Pinned modules (git::https://github.com/...) over SSH, for this run only.
+GITSSH=""
+if [ "${GIT_MODULES_OVER_SSH:-0}" = 1 ]; then
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:.insteadOf GIT_CONFIG_VALUE_0=https://github.com/
+  GITSSH="GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.git@github.com:.insteadOf GIT_CONFIG_VALUE_0=https://github.com/ "
+fi
+CLUSTER=$(cfg_pat ECS_CLUSTER_PATTERN "$ENV")
+
+LIVE_TD=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SVC" \
+  --query 'services[?status==`ACTIVE`].taskDefinition | [0]' --output text 2>/dev/null || true)
+LIVE_TAG=""
+if [ -n "$LIVE_TD" ] && [ "$LIVE_TD" != "None" ]; then
+  img=$(aws ecs describe-task-definition --task-definition "$LIVE_TD" --query 'taskDefinition.containerDefinitions[0].image' --output text)
+  LIVE_TAG=${img##*:}
+  echo "live:   ${LIVE_TD##*/}  image ${img##*/}"
+else
+  echo "live:   (service not running in $CLUSTER)"
+fi
+if [ -z "$TAG" ]; then
+  [ -n "$LIVE_TAG" ] || { echo "no live tag: pass --tag <image_number>" >&2; exit 1; }
+  TAG=$LIVE_TAG
+fi
+echo "plan:   $ENV/$SVC with image_number=$TAG  ($(git -C "$REPO" rev-parse --abbrev-ref HEAD 2>/dev/null) @ $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null))"
+
+cd "$DIR"
+terraform init -input=false -no-color > /tmp/plan-service-init.$$ 2>&1 || { cat /tmp/plan-service-init.$$; rm -f /tmp/plan-service-init.$$; exit 1; }
+rm -f /tmp/plan-service-init.$$
+
+# Plan files can hold secret values: keep them outside the repo, readable by you only.
+PLAN_DIR=$HOME/.cache/plan-service; mkdir -p "$PLAN_DIR"; chmod 700 "$PLAN_DIR"
+PLAN=$PLAN_DIR/$ENV-$SVC-$TAG.tfplan
+set +e
+terraform plan -input=false -no-color -lock=false -detailed-exitcode -var "image_number=$TAG" -out="$PLAN" > "$PLAN.txt" 2>&1
+rc=$?
+set -e
+[ $FULL -eq 1 ] && cat "$PLAN.txt"
+if [ $rc -eq 1 ]; then grep -A15 -E '^Error' "$PLAN.txt" | head -40; rm -f "$PLAN" "$PLAN.txt"; exit 1; fi
+if [ $rc -eq 0 ]; then echo "result: No changes."; rm -f "$PLAN" "$PLAN.txt"; exit 0; fi
+
+echo "result: $(grep -E '^Plan:' "$PLAN.txt")"
+terraform show -json "$PLAN" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)
+for r in p.get("resource_changes", []):
+    a = r["change"]["actions"]
+    if a in (["no-op"], ["read"]):
+        continue
+    print("   %-16s %s" % ("/".join(a), r["address"]))
+'
+# Destroys/replacements, with the same list the PR plan uses (if the repo has it).
+if [ -x "$REPO/.github/scripts/destroy_list.sh" ]; then
+  d=$(DESTROY_ALLOW_FILE="$REPO/.github/terraform-destroy-allow.conf" "$REPO/.github/scripts/destroy_list.sh" "$PLAN.txt" | awk -F'\t' '$3 == 0')
+  if [ -n "$d" ]; then
+    echo "WARNING: this plan DESTROYS or REPLACES:"
+    awk -F'\t' '{ printf "   %-8s %s\n", $1, $2 }' <<< "$d"
+  fi
+fi
+if grep -q 'aws_ecs_task_definition.this must be replaced' "$PLAN.txt"; then
+  if [ "$TAG" = "$LIVE_TAG" ]; then
+    echo "WARNING: the task definition would be replaced although the tag is the live one."
+    echo "         Something else in the container definition changed, or someone deployed meanwhile. Check with --full."
+  else
+    echo "note:   new task definition (tag $LIVE_TAG -> $TAG): applying this deploys that image."
+  fi
+fi
+rm -f "$PLAN.txt"
+echo
+echo "apply exactly this plan:"
+echo "  cd $DIR && ${GITSSH}AWS_PROFILE=$AWS_PROFILE terraform apply $PLAN && rm $PLAN"
+echo "then:   ecs-wait $ENV $SVC"

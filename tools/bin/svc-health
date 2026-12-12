@@ -1,0 +1,364 @@
+#!/usr/bin/python3 -I
+"""svc-health: one-shot health check of an ECS service (read-only).
+
+  svc-health <env> <service>                 # profile + cluster of <env> from the config
+  svc-health <env> <service> --since 2h      # log/metric window (default 30m; m/h/d)
+  svc-health <env> <service> --since 21:50   # from a time today (local time)
+  svc-health --profile P --cluster C <service>
+
+Checks: deployments and recent events; running tasks (revision, image, start time); stopped tasks
+and why (health-check kills, crashes); target health and the health check settings; whether
+the tasks started after the last change of their secrets (else a restart is needed);
+logs in the window (levels, errors, Databricks access_denied, HTTP statuses, real requests,
+slow requests); ALB 4xx/5xx and ECS CPU/memory.
+
+Never prints secret values: only secret names and change times. Log lines are shortened and
+password/token/secret-looking values are masked.
+
+Exit: 0 healthy, 1 warnings, 2 problems.
+"""
+import argparse
+import collections
+import datetime as dt
+import json
+import os
+import re
+import sys
+
+import boto3
+from botocore.exceptions import ClientError
+
+sys.dont_write_bytecode = True  # keep the tools folder clean
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402  (~/.config/workbench/config.env)
+LTZ = cfg.tz  # display time zone (TIMEZONE)
+TZL = cfg.tzlabel
+UTC = dt.timezone.utc
+ENVS = cfg.envs
+MASK = re.compile(r"(?i)((?:secret|token|password|passwd|authorization|api[_-]?key)[\"']?\s*[:=]\s*[\"']?)[^\s,\"'}]+")
+IDS = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b[0-9a-f]{24,}\b")
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+findings = []  # (level, text)
+
+
+def note(level, text):
+    findings.append((level, text))
+
+
+def tlocal(t):
+    if t is None:
+        return "-"
+    if isinstance(t, (int, float)):
+        t = dt.datetime.fromtimestamp(t / 1000, UTC)
+    return t.astimezone(LTZ).strftime("%d %b %H:%M:%S")
+
+
+def ago(t):
+    s = int((dt.datetime.now(UTC) - t).total_seconds())
+    if s < 120:
+        return f"{s}s ago"
+    if s < 7200:
+        return f"{s // 60}m ago"
+    if s < 172800:
+        return f"{s // 3600}h ago"
+    return f"{s // 86400}d ago"
+
+
+def parse_since(v):
+    now = dt.datetime.now(UTC)
+    m = re.fullmatch(r"(\d+)([mhd])", v)
+    if m:
+        n, u = int(m.group(1)), m.group(2)
+        return now - dt.timedelta(**{{"m": "minutes", "h": "hours", "d": "days"}[u]: n})
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", v)
+    if m:
+        t = dt.datetime.now(LTZ).replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+        if t > dt.datetime.now(LTZ):
+            t -= dt.timedelta(days=1)
+        return t.astimezone(UTC)
+    sys.exit(f"--since: use 30m / 2h / 1d or HH:MM (local time), not {v!r}")
+
+
+def head(title):
+    print(f"\n{C['b']}{title}{C['0']}")
+
+
+def clean(msg, n=160):
+    msg = MASK.sub(r"\1***", str(msg).replace("\n", " "))
+    return msg[:n] + ("…" if len(msg) > n else "")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("pos", nargs="+", metavar="[env] service")
+    ap.add_argument("--since", default="30m")
+    ap.add_argument("--profile")
+    ap.add_argument("--cluster")
+    ap.add_argument("--region", default=cfg.region)
+    ap.add_argument("--max-events", type=int, default=20000, help="log events to read at most (default 20000)")
+    a = ap.parse_args()
+
+    if len(a.pos) == 2:
+        env, svc = a.pos
+        if env not in ENVS:
+            sys.exit(f"env must be one of {', '.join(ENVS)}")
+        profile, cluster = a.profile or cfg.profile(env), a.cluster or cfg.cluster(env)
+    elif len(a.pos) == 1 and a.profile and a.cluster:
+        env, svc, profile, cluster = None, a.pos[0], a.profile, a.cluster
+    else:
+        ap.error("give <env> <service>, or --profile and --cluster with <service>")
+    since = parse_since(a.since)
+
+    s = boto3.Session(profile_name=profile, region_name=a.region)
+    ecs, elb, logs, cw, sm = (s.client(x) for x in ("ecs", "elbv2", "logs", "cloudwatch", "secretsmanager"))
+    account = s.client("sts").get_caller_identity()["Account"]
+
+    print(f"{C['b']}{svc}{C['0']} on {cluster} ({profile}, account {account}) · window since {tlocal(since)} {TZL} · now {tlocal(dt.datetime.now(UTC))}")
+
+    # ---------------------------------------------------------------- service
+    sv = ecs.describe_services(cluster=cluster, services=[svc])["services"]
+    if not sv or sv[0]["status"] != "ACTIVE":
+        print(f"{C['bad']}service not found or not ACTIVE{C['0']}")
+        sys.exit(2)
+    sv = sv[0]
+    head("Service")
+    dc = sv.get("deploymentConfiguration", {})
+    cb = dc.get("deploymentCircuitBreaker", {})
+    print(f"  desired {sv['desiredCount']} · running {sv['runningCount']} · pending {sv['pendingCount']}"
+          f" · grace period {sv.get('healthCheckGracePeriodSeconds', 0)}s"
+          f" · circuit breaker {'on' if cb.get('enable') else 'off'}{' + rollback' if cb.get('rollback') else ''}")
+    for d in sv["deployments"]:
+        rs = d.get("rolloutState", "-")
+        col = C["ok"] if rs == "COMPLETED" else C["bad"] if rs == "FAILED" else C["warn"]
+        print(f"  {d['status']:<8} {col}{rs:<11}{C['0']} {d['taskDefinition'].split('/')[-1]:<28} running {d['runningCount']}/{d['desiredCount']}"
+              f" failed {d.get('failedTasks', 0)} · started {tlocal(d['createdAt'])} ({ago(d['createdAt'])})"
+              + (f" · {clean(d.get('rolloutStateReason', ''), 90)}" if rs != "COMPLETED" else ""))
+        if rs == "FAILED":
+            note("bad", f"deployment FAILED: {clean(d.get('rolloutStateReason', ''), 120)}")
+        elif rs == "IN_PROGRESS" and d["status"] == "PRIMARY":
+            note("warn", f"deployment in progress since {tlocal(d['createdAt'])}")
+        if d["status"] == "PRIMARY" and d.get("failedTasks", 0):
+            note("warn", f"{d['failedTasks']} task(s) failed during the current deployment")
+    if sv["runningCount"] < sv["desiredCount"]:
+        note("bad", f"running {sv['runningCount']} < desired {sv['desiredCount']}")
+    print(f"  {C['dim']}recent events:{C['0']}")
+    for e in sv["events"][:6]:
+        print(f"    {tlocal(e['createdAt'])}  {clean(e['message'].replace('(service ' + svc + ') ', ''), 130)}")
+
+    # ---------------------------------------------------------------- tasks
+    run_arns = ecs.list_tasks(cluster=cluster, serviceName=svc, desiredStatus="RUNNING")["taskArns"]
+    stop_arns = ecs.list_tasks(cluster=cluster, serviceName=svc, desiredStatus="STOPPED")["taskArns"]
+    tasks = ecs.describe_tasks(cluster=cluster, tasks=run_arns)["tasks"] if run_arns else []
+    stopped = ecs.describe_tasks(cluster=cluster, tasks=stop_arns[:100])["tasks"] if stop_arns else []
+    head(f"Running tasks ({len(tasks)})")
+    td_arn = sv["taskDefinition"]
+    for t in sorted(tasks, key=lambda x: x.get("startedAt") or dt.datetime.now(UTC)):
+        c0 = t["containers"][0]
+        print(f"  {t['taskArn'].split('/')[-1]}  {t['taskDefinitionArn'].split('/')[-1]:<26} {c0.get('image', '').split('/')[-1]:<44}"
+              f" started {tlocal(t.get('startedAt'))} ({ago(t['startedAt']) if t.get('startedAt') else '-'}) · {t.get('healthStatus', '-')}")
+        if t["taskDefinitionArn"] != td_arn:
+            note("warn", f"task {t['taskArn'].split('/')[-1][:8]} runs {t['taskDefinitionArn'].split('/')[-1]}, service wants {td_arn.split('/')[-1]}")
+
+    recent_stops = [t for t in stopped if t.get("stoppedAt") and t["stoppedAt"] >= since]
+    head(f"Stopped tasks in the window ({len(recent_stops)})")
+    deploy_stop = re.compile(r"Scaling activity initiated by \(deployment|Deployment|ServiceSchedulerInitiated", re.I)
+    for t in sorted(recent_stops, key=lambda x: x["stoppedAt"]):
+        reason = t.get("stoppedReason", "")
+        codes = ",".join(str(c.get("exitCode", "-")) for c in t["containers"])
+        kind = "bad" if re.search(r"health check|Essential container|OutOfMemory|CannotPull|ResourceInitializationError|CannotStart", reason, re.I) else "dim"
+        if kind == "dim" and not deploy_stop.search(reason):
+            kind = "warn"
+        print(f"  {C[kind]}{tlocal(t['stoppedAt'])}  {t['taskArn'].split('/')[-1][:12]}  {t.get('stopCode', '-'):<26} exit {codes:<4} {clean(reason, 110)}{C['0']}")
+        if kind == "bad":
+            lvl = "warn" if "health check" in reason.lower() and sv["runningCount"] >= sv["desiredCount"] else "bad"
+            note(lvl, f"task stopped {tlocal(t['stoppedAt'])}: {clean(reason, 100)}"
+                 + (" (slow start? check the log timeline and the grace period)" if "health check" in reason.lower() else ""))
+    if not recent_stops:
+        print(f"  {C['dim']}none (ECS keeps stopped tasks about 1 hour){C['0']}")
+
+    # ---------------------------------------------------------------- targets
+    head("Targets")
+    tg_arns = [lb["targetGroupArn"] for lb in sv.get("loadBalancers", []) if lb.get("targetGroupArn")]
+    if not tg_arns:
+        print(f"  {C['dim']}no load balancer (scheduled/worker service){C['0']}")
+    lb_dims = []
+    for tg in elb.describe_target_groups(TargetGroupArns=tg_arns)["TargetGroups"] if tg_arns else []:
+        hs = elb.describe_target_health(TargetGroupArn=tg["TargetGroupArn"])["TargetHealthDescriptions"]
+        okn = sum(1 for h in hs if h["TargetHealth"]["State"] == "healthy")
+        print(f"  {tg['TargetGroupName']}: {C['ok'] if okn and okn == len([h for h in hs if h['TargetHealth']['State'] != 'draining']) else C['bad']}{okn}/{len(hs)} healthy{C['0']}"
+              f"  {C['dim']}(check {tg.get('HealthCheckPath')} every {tg['HealthCheckIntervalSeconds']}s, timeout {tg['HealthCheckTimeoutSeconds']}s,"
+              f" unhealthy after {tg['UnhealthyThresholdCount']}, healthy after {tg['HealthyThresholdCount']}){C['0']}")
+        for h in hs:
+            if h["TargetHealth"]["State"] != "healthy":
+                print(f"    {h['Target']['Id']}:{h['Target'].get('Port')} {h['TargetHealth']['State']} {h['TargetHealth'].get('Reason', '')} {h['TargetHealth'].get('Description', '')}")
+        if okn == 0:
+            note("bad", f"{tg['TargetGroupName']}: no healthy target")
+        for lbarn in tg.get("LoadBalancerArns", [])[:1]:
+            lb_dims.append((tg["TargetGroupArn"].split(":")[-1], lbarn.split(":loadbalancer/")[-1]))
+
+    # ---------------------------------------------------------------- secrets vs task start
+    td = ecs.describe_task_definition(taskDefinition=td_arn)["taskDefinition"]
+    cd = td["containerDefinitions"][0]
+    secret_arns = sorted({re.sub(r"(:secret:[^:]+).*", r"\1", x["valueFrom"]) for x in cd.get("secrets", []) if ":secretsmanager:" in x["valueFrom"]})
+    head(f"Secrets used ({len(secret_arns)})")
+    oldest_start = min((t["startedAt"] for t in tasks if t.get("startedAt")), default=None)
+    for arn in secret_arns:
+        try:
+            m = sm.describe_secret(SecretId=arn)
+        except ClientError as e:
+            print(f"  {arn.split(':secret:')[-1]}: {C['warn']}cannot describe ({e.response['Error']['Code']}){C['0']}")
+            continue
+        changed = m.get("LastChangedDate")
+        name = m["Name"]
+        stale = oldest_start and changed and changed > oldest_start
+        print(f"  {name:<46} changed {tlocal(changed)} ({ago(changed) if changed else '-'})"
+              + (f"  {C['bad']}AFTER the oldest task started → restart needed{C['0']}" if stale else ""))
+        if stale:
+            note("bad", f"secret {name} changed {tlocal(changed)}, after a running task started: force a new deployment")
+
+    # ---------------------------------------------------------------- logs
+    lc = cd.get("logConfiguration", {}).get("options", {})
+    group, prefix = lc.get("awslogs-group"), lc.get("awslogs-stream-prefix")
+    head(f"Logs since {tlocal(since)} ({group})")
+    if not group:
+        print("  no awslogs configuration")
+    else:
+        ids = [t["taskArn"].split("/")[-1] for t in tasks + recent_stops]
+        streams = [f"{prefix}/{cd['name']}/{i}" for i in ids] if prefix else []
+        lv = collections.Counter()
+        st = collections.Counter()
+        errs = collections.Counter()
+        err_last = {}
+        reqs = collections.Counter()
+        slow = []
+        n = 0
+        kw = {"logGroupName": group, "startTime": int(since.timestamp() * 1000)}
+        try:
+            batches = [streams[i:i + 100] for i in range(0, len(streams), 100)] or [None]
+            for b in batches:
+                if b:
+                    kw["logStreamNames"] = b
+                tok = None
+                while n < a.max_events:
+                    if tok:
+                        kw["nextToken"] = tok
+                    r = logs.filter_log_events(**kw)
+                    for ev in r["events"]:
+                        n += 1
+                        msg = ev["message"]
+                        try:
+                            d = json.loads(msg)
+                            if not isinstance(d, dict):
+                                raise ValueError
+                        except ValueError:
+                            d = None
+                        if d is None:
+                            lvl = "ERROR" if re.search(r"Traceback|Exception|Error\b|FATAL|panic", msg) else "RAW"
+                            lv[lvl] += 1
+                            if lvl == "ERROR":
+                                k = ("RAW", "", IDS.sub("<id>", clean(msg, 110)))
+                                errs[k] += 1
+                                err_last[k] = ev["timestamp"]
+                            continue
+                        level = str(d.get("level") or d.get("levelname") or "-").upper()
+                        lv[level] += 1
+                        m = str(d.get("message") or d.get("msg") or "")
+                        if d.get("log_type") == "access" or ("status" in d and "path" in d):
+                            stc = d.get("status")
+                            st[stc] += 1
+                            if d.get("path") not in ("/api/health", "/health", "/healthz"):
+                                reqs[(d.get("method"), d.get("path"), stc)] += 1
+                            dur = d.get("duration_ms") or 0
+                            if isinstance(dur, (int, float)) and dur > 3000:
+                                slow.append((dur, d.get("method"), d.get("path"), ev["timestamp"]))
+                        if level in ("ERROR", "CRITICAL", "FATAL", "WARNING", "WARN") or "access_denied" in m or "Traceback" in m:
+                            k = (level, d.get("logger") or "", IDS.sub("<id>", clean(m, 110)))
+                            errs[k] += 1
+                            err_last[k] = ev["timestamp"]
+                    tok = r.get("nextToken")
+                    if not tok:
+                        break
+                kw.pop("nextToken", None)
+        except ClientError as e:
+            print(f"  {C['warn']}cannot read logs: {e.response['Error']['Code']}{C['0']}")
+        print(f"  {n} lines{' (stopped at --max-events)' if n >= a.max_events else ''} from {len(streams) or 'all'} stream(s) · levels: "
+              + ", ".join(f"{k} {v}" for k, v in lv.most_common()))
+        if st:
+            bad5 = sum(v for k, v in st.items() if isinstance(k, int) and k >= 500)
+            print("  HTTP: " + ", ".join(f"{k} {v}" for k, v in sorted(st.items(), key=lambda x: str(x[0])))
+                  + (f"  {C['bad']}({bad5} × 5xx){C['0']}" if bad5 else ""))
+            if bad5:
+                note("bad" if bad5 > 5 else "warn", f"{bad5} HTTP 5xx in the logs")
+        if reqs:
+            print(f"  {C['dim']}requests (without health checks):{C['0']}")
+            for (meth, path, stc), v in reqs.most_common(8):
+                print(f"    {v:>5} {meth} {path} → {stc}")
+        if slow:
+            slow.sort(reverse=True)
+            print(f"  {C['warn']}slow (>3 s): {len(slow)}, slowest {int(slow[0][0])} ms {slow[0][1]} {slow[0][2]} at {tlocal(slow[0][3])}{C['0']}")
+            note("warn", f"{len(slow)} request(s) slower than 3 s")
+        if errs:
+            print(f"  {C['bad']}errors / warnings:{C['0']}")
+            for (level, lg, m), v in errs.most_common(10):
+                print(f"    {v:>4}× {level:<7} {lg[:24]:<24} {m}  {C['dim']}(last {tlocal(err_last[(level, lg, m)])}){C['0']}")
+            nerr = sum(v for (lvl, _, _), v in errs.items() if lvl not in ("WARNING", "WARN"))
+            if any("access_denied" in m for (_, _, m) in errs):
+                note("bad", "Databricks access_denied in the logs (credential scope or client)")
+            if nerr:
+                note("bad" if nerr > 3 else "warn", f"{nerr} error line(s) in the logs")
+            else:
+                note("warn", f"{sum(errs.values())} warning line(s) in the logs")
+        else:
+            print(f"  {C['ok']}no errors or warnings{C['0']}")
+
+    # ---------------------------------------------------------------- metrics
+    head("Metrics (window)")
+    end = dt.datetime.now(UTC)
+    secs = int((end - since).total_seconds())
+    period = max(60, -(-secs // (1440 * 60)) * 60)  # 60 s steps, at most 1440 datapoints
+
+    def stat(ns, name, dims, how):
+        r = cw.get_metric_statistics(Namespace=ns, MetricName=name, Dimensions=[{"Name": k, "Value": v} for k, v in dims],
+                                     StartTime=since, EndTime=end, Period=period, Statistics=[how])["Datapoints"]
+        if not r:
+            return None
+        return max(p[how] for p in r) if how == "Maximum" else sum(p[how] for p in r)
+
+    cpu = stat("AWS/ECS", "CPUUtilization", [("ClusterName", cluster), ("ServiceName", svc)], "Maximum")
+    mem = stat("AWS/ECS", "MemoryUtilization", [("ClusterName", cluster), ("ServiceName", svc)], "Maximum")
+    print(f"  ECS max CPU {cpu:.1f}% · max memory {mem:.0f}% (of the reservation)" if cpu is not None and mem is not None else "  ECS CPU/memory: no data")
+    if mem is not None and mem > 90:
+        note("warn", f"memory reached {mem:.0f}% of the reservation")
+    for tgd, lbd in lb_dims:
+        dims = [("TargetGroup", tgd), ("LoadBalancer", lbd)]
+        rq = stat("AWS/ApplicationELB", "RequestCount", dims, "Sum")
+        e5 = stat("AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", dims, "Sum")
+        e4 = stat("AWS/ApplicationELB", "HTTPCode_Target_4XX_Count", dims, "Sum")
+        elb5 = stat("AWS/ApplicationELB", "HTTPCode_ELB_5XX_Count", [("LoadBalancer", lbd)], "Sum")
+        print(f"  ALB {tgd.split('/')[1]}: requests {int(rq or 0)} (health checks not counted) · target 5xx {int(e5 or 0)} · target 4xx {int(e4 or 0)}"
+              f" · {C['dim']}whole-ALB 5xx {int(elb5 or 0)}{C['0']}")
+        if e5:
+            note("warn" if e5 < 5 else "bad", f"ALB counted {int(e5)} target 5xx")
+
+    # ---------------------------------------------------------------- verdict
+    head("Verdict")
+    worst = 0
+    for lvl, text in findings:
+        worst = max(worst, 2 if lvl == "bad" else 1)
+        print(f"  {C[lvl]}{'✖' if lvl == 'bad' else '!'} {text}{C['0']}")
+    if not findings:
+        print(f"  {C['ok']}✔ healthy: deployment complete, targets healthy, no errors in the window{C['0']}")
+    sys.exit(worst)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ClientError as e:
+        sys.exit(f"AWS error: {e.response['Error']['Code']}: {e.response['Error']['Message']}")
+    except KeyboardInterrupt:
+        sys.exit(130)

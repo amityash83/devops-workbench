@@ -1,0 +1,272 @@
+#!/usr/bin/python3 -I
+"""pr-status: where a pull request stands, from git alone (read-only; no gh needed).
+
+  pr-status 146                     # PR number (refs/pull/146/head on origin)
+  pr-status feat/my-branch          # or a branch name on origin
+  pr-status 146 --title "ci: ..."   # also check a title against the repo's PR title rule
+  pr-status 146 --repo ~/code/infra-repo
+  pr-status 146 --no-fetch          # use what's already fetched
+
+Shows: branch, merged or not, commits ahead/behind main, authors, files changed, the stacks and
+modules it touches, whether it merges cleanly into current main (and which files conflict),
+terraform fmt on the changed .tf/.tfvars of the merged result, gitleaks on the PR's commits
+(if installed), and the PR title rule (from .github/workflows/pr_title_check.yaml).
+
+With GH_TOKEN or GITHUB_TOKEN set, it also reads the PR's title, state and check results from
+the GitHub API. Nothing is pushed, checked out or changed: merges are simulated with
+`git merge-tree` and the fetched PR head is kept as origin/pr/<n>.
+
+Exit: 0 mergeable and clean, 1 warnings (behind main, fmt, title), 2 conflicts or secrets found.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+TYPES = "feat|fix|perf|refactor|revert|docs|chore|ci|test|style|build"
+findings = []
+
+
+def git(*args, check=True, repo=None):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        sys.exit(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip() if check else r
+
+
+def note(level, text):
+    findings.append((level, text))
+
+
+def head(t):
+    print(f"\n{C['b']}{t}{C['0']}")
+
+
+def check_title(title, repo, ref):
+    m = re.match(rf"^({TYPES})(\(([a-z0-9,-]+)\))?(!)?: .+", title)
+    if not m:
+        return f"must be '<type>(<scope>): <description>', types: {TYPES.replace('|', ', ')}"
+    mods = git("ls-tree", "--name-only", f"{ref}:organisation/modules", repo=repo).split()
+    allowed = {"dev", "staging", "preprod", "prod", "ci", "repo", "docs", *mods}
+    bad = [s for s in (m.group(3) or "").split(",") if s and s not in allowed]
+    if bad:
+        return f"unknown scope {', '.join(bad)}: use a module name, dev, staging, preprod, prod, ci, repo or docs"
+    return None
+
+
+def github(owner_repo, number):
+    tok = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if not tok or not number:
+        return None
+
+    def get(path):
+        req = urllib.request.Request(f"https://api.github.com/repos/{owner_repo}/{path}",
+                                     headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
+                                              "User-Agent": "pr-status"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+    try:
+        pr = get(f"pulls/{number}")
+        checks = get(f"commits/{pr['head']['sha']}/check-runs?per_page=100").get("check_runs", [])
+        return pr, checks
+    except Exception as e:  # noqa: BLE001 - informational only
+        print(f"  {C['warn']}GitHub API: {e}{C['0']}")
+        return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("pr", help="PR number or branch name")
+    ap.add_argument("--title")
+    ap.add_argument("--repo", default=os.getcwd())
+    ap.add_argument("--base", default="main")
+    ap.add_argument("--no-fetch", action="store_true")
+    a = ap.parse_args()
+    repo = git("rev-parse", "--show-toplevel", repo=a.repo)
+    url = git("remote", "get-url", "origin", repo=repo)
+    owner_repo = re.sub(r"\.git$", "", re.sub(r"^(git@github\.com:|https://github\.com/)", "", url))
+    base = f"origin/{a.base}"
+
+    number = a.pr if a.pr.isdigit() else None
+    if number:
+        ref = f"origin/pr/{number}"
+        if not a.no_fetch:
+            git("fetch", "-q", "origin", a.base, f"+refs/pull/{number}/head:refs/remotes/{ref}", repo=repo)
+    else:
+        ref = f"origin/{a.pr}"
+        if not a.no_fetch:
+            git("fetch", "-q", "origin", a.base, f"+refs/heads/{a.pr}:refs/remotes/{ref}", repo=repo)
+    sha = git("rev-parse", ref, repo=repo)
+    branches = [l.split("refs/heads/")[1] for l in git("ls-remote", "--heads", "origin", repo=repo).splitlines() if l.startswith(sha)] if number else [a.pr]
+
+    gh = github(owner_repo, number)
+    title = a.title or (gh[0]["title"] if gh else None)
+    print(f"{C['b']}{owner_repo} {'#' + number if number else ''}{C['0']} · branch {', '.join(branches) or '(not on origin any more)'} · head {sha[:9]}")
+    if gh:
+        pr = gh[0]
+        state = "merged" if pr.get("merged") else pr["state"]
+        print(f"  title: {pr['title']}\n  state: {state} · author {pr['user']['login']} · draft {pr.get('draft')} · mergeable {pr.get('mergeable_state')}")
+
+    # ------------------------------------------------------------- merged?
+    merged = git("merge-base", "--is-ancestor", sha, base, check=False, repo=repo).returncode == 0
+    if merged:
+        mc = git("log", base, "--format=%h %cs %s", "--grep", f"Merge pull request #{number} " if number else sha[:7], "-1", repo=repo) if number else ""
+        print(f"  {C['ok']}merged into {a.base}{C['0']}{' · ' + mc if mc else ''}")
+
+    mb = git("merge-base", sha, base, repo=repo)
+    if merged and number:  # what the PR brought: from the merge commit's first parent
+        mcs = git("log", base, "--merges", "--format=%H", "--grep", f"Merge pull request #{number} ", "-1", repo=repo)
+        if mcs:
+            mb = git("rev-parse", f"{mcs}^1", repo=repo)
+            mb = git("merge-base", mb, sha, repo=repo)
+    ahead = int(git("rev-list", "--count", f"{mb}..{sha}", repo=repo))
+    behind = int(git("rev-list", "--count", f"{mb}..{base}", repo=repo))
+    head("Commits")
+    if merged:
+        print(f"  {ahead} commit(s) brought in by the PR (from {mb[:9]}, {git('log', '-1', '--format=%cs', mb, repo=repo)})")
+    else:
+        print(f"  {ahead} ahead, {behind} behind {a.base} (base {mb[:9]}, {git('log', '-1', '--format=%cs', mb, repo=repo)})")
+    for l in git("log", "--no-merges", "--format=%h %an · %s", f"{mb}..{sha}", repo=repo).splitlines()[:15]:
+        print(f"    {l}")
+    merges_in = git("log", "--merges", "--format=%h %s", f"{mb}..{sha}", repo=repo).splitlines()
+    if merges_in:
+        print(f"  {C['dim']}{len(merges_in)} merge commit(s) on the branch (e.g. main merged in){C['0']}")
+    if behind and not merged:
+        note("warn" if behind < 50 else "warn", f"{behind} commit(s) behind {a.base}: plans and checks ran on an older main")
+
+    # ------------------------------------------------------------- files / stacks
+    files = git("diff", "--name-only", mb, sha, repo=repo).splitlines()
+    head(f"Files changed ({len(files)})")
+    stat = git("diff", "--stat=100", mb, sha, repo=repo).splitlines()
+    for l in stat[:25]:
+        print(f"  {l}")
+    if len(stat) > 25:
+        print(f"  {C['dim']}… {len(stat) - 25} more{C['0']}")
+    stacks, modules = set(), set()
+    for f in files:
+        m = re.match(r"(organisation/modules/[^/]+)/", f)
+        if m:
+            modules.add(m.group(1).split("/")[-1])
+        if f.startswith("organisation/live/"):
+            d = os.path.dirname(f)
+            while d.startswith("organisation/live/"):
+                if git("cat-file", "-e", f"{sha}:{d}/provider.tf", check=False, repo=repo).returncode == 0 or \
+                        git("cat-file", "-e", f"{mb}:{d}/provider.tf", check=False, repo=repo).returncode == 0:
+                    stacks.add(d.replace("organisation/live/", ""))
+                    break
+                d = os.path.dirname(d)
+    if stacks:
+        print(f"  {C['b']}stacks:{C['0']} " + ", ".join(sorted(stacks)))
+    if modules:
+        print(f"  {C['b']}modules:{C['0']} " + ", ".join(sorted(modules)) + f"  {C['dim']}(every stack using them is affected){C['0']}")
+    if any(f.startswith(".github/") for f in files):
+        print(f"  {C['b']}CI:{C['0']} " + ", ".join(sorted({f for f in files if f.startswith('.github/')}))[:300])
+
+    # ------------------------------------------------------------- merge into current main
+    head(f"Merge into current {a.base}")
+    tree = None
+    if merged:
+        print(f"  {C['dim']}already merged{C['0']}")
+    else:
+        r = subprocess.run(["git", "-C", repo, "merge-tree", "--write-tree", "--name-only", "--messages", base, sha],
+                           capture_output=True, text=True)
+        lines = r.stdout.splitlines()
+        tree = lines[0] if lines else None
+        if r.returncode == 0:
+            print(f"  {C['ok']}clean{C['0']}")
+        elif r.returncode == 1:
+            conflicted = [l for l in lines[1:] if l and not l.startswith(("Auto-merging", "CONFLICT")) and "\t" not in l]
+            msgs = [l for l in lines if l.startswith("CONFLICT")]
+            print(f"  {C['bad']}conflicts in {len(conflicted)} file(s):{C['0']}")
+            for m in msgs:
+                print(f"    {m}")
+            note("bad", f"conflicts with {a.base}: " + ", ".join(conflicted))
+            tree = None
+        else:
+            print(f"  {C['warn']}merge-tree failed: {r.stderr.strip()}{C['0']}")
+
+    # ------------------------------------------------------------- fmt on the merged result
+    tf = [f for f in files if f.endswith((".tf", ".tfvars"))]
+    if tf and shutil.which("terraform"):
+        head("terraform fmt (changed files)")
+        src = tree or sha
+        with tempfile.TemporaryDirectory() as tmp:
+            for f in tf:
+                blob = git("cat-file", "-e", f"{src}:{f}", check=False, repo=repo)
+                if blob.returncode != 0:
+                    continue  # deleted
+                os.makedirs(os.path.join(tmp, os.path.dirname(f)), exist_ok=True)
+                with open(os.path.join(tmp, f), "wb") as fh:  # raw bytes: whitespace matters to fmt
+                    fh.write(subprocess.run(["git", "-C", repo, "show", f"{src}:{f}"], capture_output=True, check=True).stdout)
+            r = subprocess.run(["terraform", "fmt", "-check", "-list=true", "-recursive", tmp], capture_output=True, text=True)
+            bad = [os.path.relpath(x, tmp) for x in r.stdout.split()]
+            if bad:
+                print(f"  {C['warn']}not formatted: {', '.join(bad)}{C['0']}")
+                note("warn", f"terraform fmt needed: {', '.join(bad)}")
+            else:
+                print(f"  {C['ok']}ok ({len(tf)} file(s)){C['0']}")
+
+    # ------------------------------------------------------------- secrets
+    if shutil.which("gitleaks") and ahead:
+        head("gitleaks (PR commits)")
+        r = subprocess.run(["gitleaks", "detect", "--source", repo, "--redact", "--no-banner", "--log-opts", f"{mb}..{sha}"],
+                           capture_output=True, text=True)
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode == 0:
+            print(f"  {C['ok']}no leaks{C['0']}")
+        elif "leaks found" in out.lower() or r.returncode == 1:
+            n = re.search(r"leaks found: (\d+)", out)
+            print(f"  {C['bad']}leaks found{': ' + n.group(1) if n else ''} (run gitleaks detect --log-opts '{mb[:9]}..{sha[:9]}' --redact -v){C['0']}")
+            note("bad", "gitleaks found possible secrets in the PR's commits")
+        else:
+            print(f"  {C['warn']}gitleaks: {out.splitlines()[-1] if out else r.returncode}{C['0']}")
+
+    # ------------------------------------------------------------- title
+    head("PR title")
+    if title:
+        err = check_title(title, repo, base)
+        if err:
+            print(f"  {C['bad']}✖ {title!r}: {err}{C['0']}")
+            note("warn", f"PR title fails the check: {err}")
+        else:
+            print(f"  {C['ok']}✔ {title}{C['0']}")
+    else:
+        print(f"  {C['dim']}unknown (no GH_TOKEN): check one with --title \"...\"{C['0']}")
+        subj = git("log", "--no-merges", "-1", "--format=%s", f"{mb}..{sha}", repo=repo)
+        if subj:
+            err = check_title(subj, repo, base)
+            print(f"  {C['dim']}latest commit subject {'passes' if not err else 'would fail'} the rule: {subj}{C['0']}")
+
+    # ------------------------------------------------------------- checks (API)
+    if gh:
+        head("Checks (head commit)")
+        for c in sorted(gh[1], key=lambda x: x["name"]):
+            concl = c.get("conclusion") or c["status"]
+            col = C["ok"] if concl == "success" else C["dim"] if concl in ("skipped", "neutral") else C["bad"] if concl in ("failure", "timed_out", "cancelled", "action_required") else C["warn"]
+            print(f"  {col}{concl:<10}{C['0']} {c['name']}")
+            if concl in ("failure", "timed_out"):
+                note("bad", f"check failed: {c['name']}")
+
+    head("Summary")
+    worst = 0
+    for lvl, t in findings:
+        worst = max(worst, 2 if lvl == "bad" else 1)
+        print(f"  {C[lvl]}{'✖' if lvl == 'bad' else '!'} {t}{C['0']}")
+    if not findings:
+        print(f"  {C['ok']}✔ {'merged' if merged else 'merges cleanly into current ' + a.base}, nothing found{C['0']}")
+    sys.exit(worst)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

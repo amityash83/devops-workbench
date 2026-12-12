@@ -1,0 +1,245 @@
+#!/usr/bin/python3 -I
+"""svc-logs: logs of an ECS service, readable, without the health-check noise (read-only).
+
+  svc-logs <env> <service>                  # last 15 min, running tasks, health checks hidden
+  svc-logs <env> <service> -f               # follow live (Ctrl+C to stop)
+  svc-logs <env> <service> --errors         # only ERROR/WARNING, tracebacks, access_denied, 5xx
+  svc-logs <env> <service> --since 2h       # 30m / 2h / 1d, or HH:MM (local time, today)
+  svc-logs <env> <service> --grep timeout             # case-insensitive text match
+  svc-logs <env> <service> --all-tasks      # every stream in the window (incl. stopped tasks)
+  svc-logs <env> <service> --task e35cb782  # one task (id prefix)
+  svc-logs <env> <service> --health         # keep /api/health lines
+  svc-logs <env> <service> --raw            # print messages as they are (still masked)
+  svc-logs --profile P --cluster C <service>
+
+The current task ids come from ECS each time, so the command keeps working after a deploy;
+with -f, new tasks of a deployment are picked up as they start.
+Times are local (TIMEZONE in ~/.config/workbench/config.env). password/token/secret-looking values are masked.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+import time
+
+import boto3
+from botocore.exceptions import ClientError
+
+sys.dont_write_bytecode = True  # keep the tools folder clean
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402  (~/.config/workbench/config.env)
+LTZ = cfg.tz  # display time zone (TIMEZONE)
+TZL = cfg.tzlabel
+UTC = dt.timezone.utc
+ENVS = cfg.envs
+MASK = re.compile(r"(?i)((?:secret|token|password|passwd|authorization|api[_-]?key)[\"']?\s*[:=]\s*[\"']?)[^\s,\"'}]+")
+HEALTH = ("/api/health", "/health", "/healthz")
+ERR_RAW = re.compile(r"Traceback|Exception|\bError\b|FATAL|panic|access_denied", re.I)
+
+C = {"ERROR": "\033[31m", "CRITICAL": "\033[31m", "WARNING": "\033[33m", "WARN": "\033[33m", "dim": "\033[2m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+
+def parse_since(v):
+    now = dt.datetime.now(UTC)
+    m = re.fullmatch(r"(\d+)([mhd])", v)
+    if m:
+        return now - dt.timedelta(**{{"m": "minutes", "h": "hours", "d": "days"}[m.group(2)]: int(m.group(1))})
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", v)
+    if m:
+        t = dt.datetime.now(LTZ).replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+        if t > dt.datetime.now(LTZ):
+            t -= dt.timedelta(days=1)
+        return t.astimezone(UTC)
+    sys.exit(f"--since: use 30m / 2h / 1d or HH:MM (local time), not {v!r}")
+
+
+def fmt(ev, a, streams_short):
+    """Return the line to print, or None to skip it."""
+    msg = ev["message"].rstrip("\n")
+    t = dt.datetime.fromtimestamp(ev["timestamp"] / 1000, UTC).astimezone(LTZ).strftime("%H:%M:%S")
+    task = streams_short.get(ev["logStreamName"], ev["logStreamName"].split("/")[-1][:8])
+    try:
+        d = json.loads(msg)
+        if not isinstance(d, dict):
+            raise ValueError
+    except ValueError:
+        d = None
+
+    if d is None:
+        is_err = bool(ERR_RAW.search(msg))
+        if a.errors and not is_err:
+            return None
+        if a.grep and a.grep.lower() not in msg.lower():
+            return None
+        col = C["ERROR"] if is_err else ""
+        return f"{C['dim']}{t} {task}{C['0']} {col}{MASK.sub(r'\1***', msg)}{C['0'] if col else ''}"
+
+    path = d.get("path")
+    if not a.health and path in HEALTH:
+        a.hidden_health += 1
+        return None
+    level = str(d.get("level") or d.get("levelname") or "-").upper()
+    m = str(d.get("message") or d.get("msg") or "")
+    status = d.get("status")
+    is_err = level in ("ERROR", "CRITICAL", "FATAL", "WARNING", "WARN") or "access_denied" in m or "Traceback" in m \
+        or (isinstance(status, int) and status >= 500)
+    if a.errors and not is_err:
+        return None
+    if a.grep and a.grep.lower() not in msg.lower():
+        return None
+    if a.raw:
+        return f"{C['dim']}{t} {task}{C['0']} {MASK.sub(r'\1***', msg)}"
+    extra = ""
+    if path:
+        extra = f" {d.get('method', '')} {path} → {status}"
+        if d.get("duration_ms") is not None:
+            extra += f" {d['duration_ms']:.0f}ms" if isinstance(d["duration_ms"], (int, float)) else f" {d['duration_ms']}ms"
+    for k in ("error", "exc_info", "exception", "stack"):
+        if d.get(k):
+            extra += f" | {k}: {str(d[k])[:600]}"
+    col = C.get(level, C["ERROR"] if is_err else "")
+    lg = str(d.get("logger") or "")
+    lg = lg if len(lg) <= 28 else "…" + lg[-27:]
+    return f"{C['dim']}{t} {task}{C['0']} {col}{level:<7}{C['0'] if col else ''} {C['dim']}{lg:<28}{C['0']} {MASK.sub(r'\1***', m)}{extra}"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("pos", nargs="+", metavar="[env] service")
+    ap.add_argument("--since", default="15m")
+    ap.add_argument("-f", "--follow", action="store_true")
+    ap.add_argument("--errors", action="store_true")
+    ap.add_argument("--grep")
+    ap.add_argument("--all-tasks", action="store_true")
+    ap.add_argument("--task")
+    ap.add_argument("--health", action="store_true")
+    ap.add_argument("--raw", action="store_true")
+    ap.add_argument("--profile")
+    ap.add_argument("--cluster")
+    ap.add_argument("--region", default=cfg.region)
+    ap.add_argument("--limit", type=int, default=5000, help="lines to print at most without -f (default 5000)")
+    a = ap.parse_args()
+    a.hidden_health = 0
+
+    if len(a.pos) == 2:
+        env, svc = a.pos
+        if env not in ENVS:
+            sys.exit(f"env must be one of {', '.join(ENVS)}")
+        profile, cluster = a.profile or cfg.profile(env), a.cluster or cfg.cluster(env)
+    elif len(a.pos) == 1 and a.profile and a.cluster:
+        svc, profile, cluster = a.pos[0], a.profile, a.cluster
+    else:
+        ap.error("give <env> <service>, or --profile and --cluster with <service>")
+
+    s = boto3.Session(profile_name=profile, region_name=a.region)
+    ecs, logs = s.client("ecs"), s.client("logs")
+
+    sv = ecs.describe_services(cluster=cluster, services=[svc])["services"]
+    if not sv or sv[0]["status"] != "ACTIVE":
+        sys.exit(f"{svc}: service not found or not ACTIVE on {cluster}")
+    td = ecs.describe_task_definition(taskDefinition=sv[0]["taskDefinition"])["taskDefinition"]
+    cd = td["containerDefinitions"][0]
+    opts = cd.get("logConfiguration", {}).get("options", {})
+    group, prefix = opts.get("awslogs-group"), opts.get("awslogs-stream-prefix")
+    if not group:
+        sys.exit("the task definition has no awslogs configuration")
+
+    def current_streams():
+        if a.all_tasks:
+            return None
+        arns = ecs.list_tasks(cluster=cluster, serviceName=svc, desiredStatus="RUNNING")["taskArns"]
+        ids = [x.split("/")[-1] for x in arns]
+        if a.task:
+            stopped = ecs.list_tasks(cluster=cluster, serviceName=svc, desiredStatus="STOPPED")["taskArns"]
+            ids = [x.split("/")[-1] for x in arns + stopped if x.split("/")[-1].startswith(a.task)]
+            if not ids:  # stopped longer than ~1 h ago: match the stream name directly
+                r = logs.describe_log_streams(logGroupName=group, logStreamNamePrefix=f"{prefix}/{cd['name']}/{a.task}", limit=5)
+                return [x["logStreamName"] for x in r["logStreams"]] or sys.exit(f"no task or log stream starting with {a.task}")
+        return [f"{prefix}/{cd['name']}/{i}" for i in ids] if prefix and ids else None
+
+    streams = current_streams()
+    short = {}
+
+    def label(sts):
+        for st in sts or []:
+            short.setdefault(st, st.split("/")[-1][:8])
+
+    label(streams)
+    since = parse_since(a.since)
+    scope = "all streams" if streams is None else ", ".join(x.split("/")[-1][:8] for x in streams)
+    print(f"{C['dim']}{svc} · {group} · since {since.astimezone(LTZ):%d %b %H:%M} {TZL} · tasks: {scope}"
+          f"{' · errors only' if a.errors else ''}{' · grep ' + repr(a.grep) if a.grep else ''}{' · following' if a.follow else ''}{C['0']}")
+
+    start = int(since.timestamp() * 1000)
+    seen = set()
+    printed = 0
+    last_refresh = time.time()
+    while True:
+        kw = {"logGroupName": group, "startTime": start}
+        if streams:
+            kw["logStreamNames"] = streams[:100]
+        events = []
+        tok = None
+        try:
+            while True:
+                if tok:
+                    kw["nextToken"] = tok
+                r = logs.filter_log_events(**kw)
+                events.extend(r["events"])
+                tok = r.get("nextToken")
+                if not tok or (not a.follow and len(events) > a.limit * 20):
+                    break
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ResourceNotFoundException" and streams:
+                events = []  # a new task's stream doesn't exist yet
+            else:
+                raise
+        events.sort(key=lambda e: (e["timestamp"], e["eventId"]))
+        for ev in events:
+            if ev["eventId"] in seen:
+                continue
+            seen.add(ev["eventId"])
+            if ev["logStreamName"] not in short:
+                short[ev["logStreamName"]] = ev["logStreamName"].split("/")[-1][:8]
+            line = fmt(ev, a, short)
+            if line is not None:
+                print(line, flush=True)
+                printed += 1
+                if not a.follow and printed >= a.limit:
+                    print(f"{C['dim']}… stopped at --limit {a.limit}{C['0']}")
+                    return
+        if not a.follow:
+            if printed == 0:
+                hid = f"; {a.hidden_health} health-check line(s) hidden, --health shows them" if a.hidden_health else ""
+                print(f"{C['dim']}(no matching lines{hid}){C['0']}")
+            return
+        if events:
+            start = max(start, events[-1]["timestamp"] - 5000)  # small overlap, de-duplicated by eventId
+        if len(seen) > 200000:
+            seen = set(e["eventId"] for e in events)
+        if time.time() - last_refresh > 30 and not a.all_tasks:  # pick up tasks of a new deployment
+            new = current_streams()
+            if new and set(new) != set(streams or []):
+                added = [x.split("/")[-1][:8] for x in set(new) - set(streams or [])]
+                if added:
+                    print(f"{C['dim']}--- new task(s): {', '.join(added)}{C['0']}", flush=True)
+                streams = new
+                label(streams)
+            last_refresh = time.time()
+        time.sleep(3)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ClientError as e:
+        sys.exit(f"AWS error: {e.response['Error']['Code']}: {e.response['Error']['Message']}")
+    except BrokenPipeError:  # e.g. | head
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(0)

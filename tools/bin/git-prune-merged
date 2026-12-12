@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# git prune-merged: delete local branches whose work is already in the
+# default branch (origin/main, origin/dev, ...).
+#
+#   git prune-merged             # dry run: show what would be deleted and what is kept
+#   git prune-merged --delete    # delete them
+#   git prune-merged --base origin/dev
+#
+# A branch is deleted only if ONE of these is true:
+#   merged    every commit of the branch is in the base (normal merge / fast-forward)
+#   squashed  the branch's combined change already exists in the base as a commit
+#             (squash merge / rebase merge), checked with `git cherry`
+# Never touched: the current branch, the base branch itself, main/master/dev/
+# staging/preprod/prod, and any branch with commits not yet in the base.
+set -euo pipefail
+
+delete=0
+base=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --delete) delete=1 ;;
+    --base) base="${2:?--base needs a ref, e.g. origin/main}"; shift ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+git rev-parse --git-dir >/dev/null
+git fetch --quiet --prune origin
+
+if [ -z "$base" ]; then
+  base=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)
+  [ -n "$base" ] || base=origin/main
+fi
+git rev-parse --verify --quiet "$base" >/dev/null || { echo "base $base not found" >&2; exit 1; }
+
+current=$(git branch --show-current)
+protected="^(main|master|dev|develop|staging|preprod|prod|${base#origin/})$"
+
+echo "Repo: $(basename "$(git rev-parse --show-toplevel)")   base: $base   current: ${current:-detached}"
+[ $delete -eq 1 ] || echo "(dry run: add --delete to delete)"
+echo
+
+n_del=0; n_keep=0
+while IFS= read -r b; do
+  [ -n "$b" ] || continue
+  if [ "$b" = "$current" ] || [[ "$b" =~ $protected ]]; then
+    printf '  keep     %-55s %s\n' "$b" "(current or protected)"; n_keep=$((n_keep+1)); continue
+  fi
+
+  reason=""
+  if git merge-base --is-ancestor "$b" "$base"; then
+    reason="merged"
+  else
+    # Squash/rebase merge: build one commit holding the branch's whole change on
+    # top of its merge base, then ask git cherry whether base has an equivalent.
+    mb=$(git merge-base "$base" "$b")
+    tmp=$(git commit-tree "$(git rev-parse "$b^{tree}")" -p "$mb" -m tmp)
+    [[ $(git cherry "$base" "$tmp") == "-"* ]] && reason="squashed"
+  fi
+
+  if [ -n "$reason" ]; then
+    n_del=$((n_del+1))
+    if [ $delete -eq 1 ]; then
+      git branch -D "$b" >/dev/null && printf '  deleted  %-55s %s\n' "$b" "($reason)"
+    else
+      printf '  delete   %-55s %s\n' "$b" "($reason)"
+    fi
+  else
+    ahead=$(git rev-list --count "$base..$b")
+    up=$(git for-each-ref --format='%(upstream:short)' "refs/heads/$b")
+    note="$ahead commit(s) not in $base"
+    [ -z "$up" ] && note="$note, never pushed"
+    printf '  keep     %-55s %s\n' "$b" "($note)"; n_keep=$((n_keep+1))
+  fi
+done < <(git for-each-ref --format='%(refname:short)' refs/heads)
+
+echo
+[ $delete -eq 1 ] && echo "Deleted $n_del, kept $n_keep." || echo "Would delete $n_del, keep $n_keep."

@@ -1,0 +1,480 @@
+#!/usr/bin/python3 -I
+"""cert-import — import a CA certificate bundle (CERT_SOURCE) into ACM for a public host, correctly.
+Hosts, folders, profiles and region come from ~/.config/workbench/config.env.
+Run `cert-import` with no arguments for a short overview, `cert-import help` for every option,
+`cert-import guide` for the step-by-step procedure, `cert-import list` for what is where now.
+"""
+import argparse
+import atexit
+import datetime as dt
+import difflib
+import glob
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True  # keep the tools folder clean
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402  (~/.config/workbench/config.env)
+
+ENVS = cfg.envs
+ALIASES = {k: v for k, v in {"stg": "staging", "stage": "staging", "production": "prod", "prd": "prod",
+                             "pre-prod": "preprod", "development": "dev"}.items() if v in ENVS}
+CERT_DIR = cfg.get("CERT_DIR")
+CERT_SOURCE = cfg.get("CERT_SOURCE", "the CA")
+SRC = CERT_SOURCE.split(" (")[0]          # "Portal (portal.example.com)" -> "Portal"
+EDGE = cfg.get("EDGE_PROXY", "the edge proxy")
+# env -> (public host, default download folder under CERT_DIR); envs without PUBLIC_HOST_<env> are skipped
+HOSTS = {e: (cfg.per_env("PUBLIC_HOST", e), cfg.per_env("CERT_FOLDER", e)) for e in ENVS
+         if cfg.raw.get(f"PUBLIC_HOST_{e}") and cfg.raw.get(f"CERT_FOLDER_{e}")}
+ENVS = tuple(HOSTS)
+PEM = re.compile(r"-----BEGIN ([A-Z ]+)-----.*?-----END \1-----\n?", re.S)
+KEYTYPES = ["RSA_2048", "RSA_3072", "RSA_4096", "EC_prime256v1", "EC_secp384r1"]
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+failed = False
+WORK = None
+
+USAGE = f"""{C['b']}cert-import{C['0']} — put a {SRC} certificate into AWS ACM for a public URL, with the right chain.
+
+  cert-import <env> [bundle]            check everything, change nothing
+  cert-import <env> [bundle] --import   check, ask you, import, check again
+  cert-import list                      what's in ACM and in your download folders now
+  cert-import guide                     the whole procedure, step by step
+  cert-import help                      every option, examples, what it never does
+
+  <env>     dev | staging | preprod | prod     (stg, production … also accepted)
+  [bundle]  the {SRC} PEM file or its folder; default: {CERT_DIR}/<host-folder>
+
+Example:  cert-import staging            # checks the staging bundle against ACM
+"""
+
+HELP = f"""{USAGE}
+{C['b']}Options{C['0']}
+  --import          After all checks pass, import over the existing ACM certificate (same ARN, so the load
+                    balancer and Terraform don't change). Asks first; for prod you type the domain.
+                    Without it the script only checks and changes nothing.
+  --no-key          Check the certificates only; don't read or decrypt the private key. Can't be combined
+                    with --import (the import needs the key).
+  --pass-file FILE  File with the key password. Default: pass.txt next to the bundle. If there is no file,
+                    openssl asks for the password (not shown, not stored).
+  --arn ARN         The ACM certificate to import over. Default: the one IMPORTED certificate in ACM with the
+                    bundle's domain. Needed only if there are several.
+
+{C['b']}Hosts and default folders{C['0']}  ({CERT_DIR}/…)
+""" + "".join(f"  {e:<8} {h:<28} {d}/\n" for e, (h, d) in HOSTS.items()) + f"""
+{C['b']}Examples{C['0']}
+  cert-import list
+  cert-import staging                                          # checks, default folder
+  cert-import prod ~/Downloads/<host>.pem --no-key  # certificate checks only
+  cert-import staging --import                                 # check + import (asks y/N)
+  cert-import prod --import                                    # check + import (type the domain)
+
+{C['b']}What it checks{C['0']}  (any ✗ stops it; nothing is imported)
+  certificate #1 is the server certificate: domain, SAN, days left
+  chain = the intermediate(s) only — the server certificate is never put in the chain, the root is left out
+  openssl verify of the certificate with that chain
+  the private key decrypts and matches the certificate
+  ACM: same serial (re-import, e.g. to fix the chain) or a newer certificate (renewal; must expire later)
+  ACM: the target certificate is the same domain and is attached to a load balancer
+After --import it reads ACM back: serial, expiry, chain, verify, load balancer.
+
+{C['b']}What it never does{C['0']}
+  print the key or the password · create a new ACM certificate (new ARN) · change the load balancer,
+  Terraform or {EDGE} · delete your downloaded files. The decrypted key exists only in a private
+  temporary folder (mode 700) and is shredded when the script ends, also on Ctrl-C or errors.
+
+{C['b']}Exit codes{C['0']}  0 checks passed (and imported, with --import) · 1 a check failed or you cancelled · 2 usage/AWS error
+"""
+
+GUIDE = f"""{C['b']}Renewing or fixing a public certificate — step by step{C['0']}
+
+{C['b']}0. Know which certificate{C['0']}
+   Each public URL has two. Browsers see the {EDGE} edge certificate (often short-lived) — {EDGE}
+   renews it automatically; nothing to do, not handled here. Between {EDGE} and the AWS load balancer is
+   the origin certificate (from {SRC}) in ACM — that's this script. Check the edge one with:
+     echo | openssl s_client -connect <host>:443 -servername <host> 2>/dev/null | openssl x509 -noout -issuer -enddate
+
+{C['b']}1. See where things stand{C['0']}
+     cert-import list
+   Shows each environment's origin certificate in ACM (expiry, chain OK?) and your download folders.
+
+{C['b']}2. Download from {SRC}{C['0']}
+   The certificate with private key and chain, PEM format, with a password. Save it as
+     {CERT_DIR}/<host-folder>/1.chain.pem   and the password in   pass.txt   in the same folder
+   (host folders: {', '.join(d for _, d in HOSTS.values())}).
+   Lock it:  chmod 700 <folder>; chmod 600 <folder>/*
+
+{C['b']}3. Check (changes nothing){C['0']}
+     cert-import <env>
+   Every line should be ✓. "same certificate as in ACM" = re-import (chain fix); "renewal" = newer certificate.
+
+{C['b']}4. Import{C['0']}  (prod: in the change window)
+     cert-import <env> --import
+   Confirms, imports over the same ARN, then re-checks ACM. No downtime; the load balancer picks it up.
+
+{C['b']}5. Afterwards{C['0']}
+   curl https://<host>/ works · shred -u <folder>/pass.txt · note it on the Jira ticket.
+   daily-brief (morning) flags a wrong chain or an expiry within 45 days, so mistakes surface the next day.
+
+{C['b']}If a check fails{C['0']}
+   0 intermediates / server certificate appears again → wrong download: get the PEM "with chain" again.
+   key does NOT match → the key belongs to another certificate (e.g. an older request); download again.
+   could not decrypt → wrong password (check pass.txt; it must contain only the password).
+   not newer than ACM → you downloaded the old certificate; {SRC} shows the latest one by date.
+   0 imported certificates for <domain> → wrong environment for this bundle (see: cert-import list).
+"""
+
+
+def say(level, text):
+    global failed
+    failed |= level == "bad"
+    print(f"  {C[level]}{ {'ok': '✓', 'warn': '!', 'bad': '✗', 'dim': '·'}[level]} {text}{C['0']}")
+
+
+def cn_of(dn):
+    m = re.search(r"CN\s*=\s*([^,/\n]+)", dn or "")
+    return m[1].strip() if m else (dn or "")
+
+
+def ossl(*args, inp=None, check=True):
+    r = subprocess.run(["openssl", *args], input=inp, capture_output=True, text=True)
+    if check and r.returncode:
+        raise RuntimeError(f"openssl {args[0]}: {r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'failed'}")
+    return r
+
+
+def info(pem):
+    out = ossl("x509", "-noout", "-subject", "-issuer", "-serial", "-enddate", "-ext", "subjectAltName", inp=pem).stdout
+    g = lambda k: (re.search(rf"^{k}=\s*(.*)$", out, re.M) or [None, ""])[1].strip()
+    san = re.findall(r"DNS:([^,\s]+)", out)
+    end = dt.datetime.strptime(g("notAfter"), "%b %d %H:%M:%S %Y %Z").replace(tzinfo=dt.timezone.utc)
+    return {"cn": cn_of(g("subject")), "subject": g("subject"), "issuer": g("issuer"), "serial": g("serial").upper(),
+            "end": end, "san": san, "self_signed": g("subject") == g("issuer")}
+
+
+def pubhash(pem, is_key=False, keyfile=None):
+    if is_key:
+        out = ossl("pkey", "-in", keyfile, "-pubout").stdout
+    else:
+        out = ossl("x509", "-noout", "-pubkey", inp=pem).stdout
+    return subprocess.run(["sha256sum"], input=out, capture_output=True, text=True).stdout.split()[0]
+
+
+def cleanup():
+    if WORK and os.path.isdir(WORK):
+        for f in glob.glob(os.path.join(WORK, "*.key")):
+            subprocess.run(["shred", "-u", f], capture_output=True)
+        shutil.rmtree(WORK, ignore_errors=True)
+
+
+def fail_usage(msg, hint=None):
+    print(f"{C['bad']}cert-import: {msg}{C['0']}", file=sys.stderr)
+    if hint:
+        print(f"  {hint}", file=sys.stderr)
+    print(f"\n{USAGE}", file=sys.stderr)
+    sys.exit(2)
+
+
+class Parser(argparse.ArgumentParser):
+    OPTS = ["--import", "--no-key", "--pass-file", "--arn", "--help"]
+
+    def error(self, message):
+        hint = None
+        m = re.search(r"unrecognized arguments: (.*)", message)
+        if m:
+            for bad in m[1].split():
+                close = difflib.get_close_matches(bad, self.OPTS, n=1, cutoff=0.5)
+                hint = f"Did you mean {close[0]}?" if close else "Options: " + " ".join(self.OPTS)
+        elif "expected one argument" in message:
+            hint = f"This option needs a value, e.g. --pass-file {CERT_DIR}/<folder>/pass.txt"
+        fail_usage(message, hint)
+
+
+def resolve_env(word):
+    w = word.lower()
+    if w in ENVS:
+        return w
+    if w in ALIASES:
+        return ALIASES[w]
+    close = difflib.get_close_matches(w, list(ENVS) + list(ALIASES), n=1, cutoff=0.5)
+    fail_usage(f"unknown environment '{word}'",
+               f"Did you mean {ALIASES.get(close[0], close[0])}?" if close else f"Use one of: {', '.join(ENVS)}")
+
+
+def resolve_bundle(env, given):
+    folder = os.path.join(CERT_DIR, HOSTS[env][1])
+    path = os.path.expanduser(given) if given else folder
+    if not given:
+        print(f"{C['dim']}No bundle given — using the default folder for {env}: {folder}{C['0']}")
+    if not os.path.exists(path):
+        have = sorted(d for d in os.listdir(CERT_DIR)) if os.path.isdir(CERT_DIR) else []
+        fail_usage(f"{path} doesn't exist",
+                   f"Download the {HOSTS[env][0]} bundle from {SRC} into {folder}/ (see: cert-import guide)."
+                   + (f" Folders found: {', '.join(have)}" if have else ""))
+    if os.path.isdir(path):
+        cands = sorted(glob.glob(os.path.join(path, "*.pem")))
+        if len(cands) != 1:
+            fail_usage(f"{path}: expected one .pem bundle, found {len(cands)}",
+                       "Pass the file itself: cert-import " + env + " " + os.path.join(path, "<file>.pem"))
+        path = cands[0]
+    return path
+
+
+def cmd_list():
+    """Read-only overview: ACM origin certificates per env + download folders."""
+    now = dt.datetime.now(dt.timezone.utc)
+    print(f"{C['b']}Origin certificates in ACM{C['0']} (imported, public hosts)")
+    for env, (host, folder) in HOSTS.items():
+        try:
+            acm = boto3.Session(profile_name=cfg.profile(env)).client("acm", region_name=cfg.region)
+            certs = [c for p in acm.get_paginator("list_certificates").paginate(Includes={"keyTypes": KEYTYPES})
+                     for c in p["CertificateSummaryList"] if c.get("Type") == "IMPORTED" and c["DomainName"] == host]
+        except (ClientError, BotoCoreError) as e:
+            print(f"  {env:<8} {host:<28} {C['warn']}cannot read ACM ({type(e).__name__}){C['0']}")
+            continue
+        if not certs:
+            print(f"  {env:<8} {host:<28} {C['dim']}no imported certificate{C['0']}")
+        for c in certs:
+            d = acm.describe_certificate(CertificateArn=c["CertificateArn"])["Certificate"]
+            g = acm.get_certificate(CertificateArn=c["CertificateArn"])
+            chain = [info(m[0]) for m in PEM.finditer(g.get("CertificateChain", ""))]
+            ok = chain and all(x["cn"] != host for x in chain)
+            days = (d["NotAfter"] - now).days
+            col = "bad" if days < 20 else "warn" if days < 45 else "ok"
+            print(f"  {env:<8} {host:<28} {C[col]}expires {d['NotAfter']:%d %b %Y} ({days} d){C['0']}  "
+                  f"chain {C['ok'] + 'OK' if ok else C['bad'] + 'WRONG'}{C['0']}  "
+                  f"{'on load balancer' if d.get('InUseBy') else C['warn'] + 'not in use' + C['0']}")
+    print(f"\n{C['b']}Download folders{C['0']} {CERT_DIR}")
+    if not os.path.isdir(CERT_DIR):
+        print("  (none)")
+        return 0
+    for env, (host, folder) in HOSTS.items():
+        p = os.path.join(CERT_DIR, folder)
+        if not os.path.isdir(p):
+            print(f"  {env:<8} {folder:<28} {C['dim']}—{C['0']}")
+            continue
+        files = sorted(os.listdir(p))
+        loose = [f for f in files if os.stat(os.path.join(p, f)).st_mode & (stat.S_IRGRP | stat.S_IROTH)]
+        loose_dir = os.stat(p).st_mode & (stat.S_IRGRP | stat.S_IROTH | stat.S_IXOTH)
+        note = ""
+        pem = [f for f in files if f.endswith(".pem")]
+        if len(pem) == 1:
+            try:
+                b = open(os.path.join(p, pem[0])).read()
+                first = next(PEM.finditer(b))[0]
+                I = info(first)
+                note = f"bundle {I['cn']} expires {I['end']:%d %b %Y}"
+            except (OSError, StopIteration, RuntimeError, ValueError):
+                note = "bundle unreadable"
+        warn = []
+        if loose or loose_dir:
+            warn.append(f"readable by others ({', '.join(loose) or 'folder'}) → chmod 700 {p}; chmod 600 {p}/*")
+        if "pass.txt" in files:
+            warn.append("pass.txt present → shred -u after use")
+        if any(os.path.isdir(os.path.join(p, f)) for f in files):
+            warn.append("sub-folder present (old extracted keys?) → check and shred")
+        print(f"  {env:<8} {folder:<28} {', '.join(files)}  {C['dim']}{note}{C['0']}")
+        for w in warn:
+            print(f"  {'':<8} {C['warn']}! {w}{C['0']}")
+    return 0
+
+
+def main():
+    global WORK
+    argv = sys.argv[1:]
+    if not argv:
+        print(USAGE)
+        return 0
+    first = argv[0].lower()
+    if first in ("help", "-h", "--help", "-help", "?"):
+        print(HELP)
+        return 0
+    if first in ("guide", "howto", "how", "steps"):
+        print(GUIDE)
+        return 0
+    if first in ("list", "ls", "status"):
+        return cmd_list()
+    if first.startswith("-"):
+        fail_usage(f"the environment comes first, before options ({argv[0]})", "e.g. cert-import staging --import")
+
+    ap = Parser(prog="cert-import", add_help=False)
+    ap.add_argument("env")
+    ap.add_argument("bundle", nargs="?")
+    ap.add_argument("--pass-file")
+    ap.add_argument("--arn")
+    ap.add_argument("--import", dest="do_import", action="store_true")
+    ap.add_argument("--no-key", action="store_true")
+    ap.add_argument("--help", "-h", action="store_true")
+    a = ap.parse_args(argv)
+    if a.help:
+        print(HELP)
+        return 0
+    a.env = resolve_env(a.env)
+    if a.do_import and a.no_key:
+        fail_usage("--import and --no-key can't be used together", "The import needs the key; drop --no-key.")
+    if a.pass_file and not os.path.isfile(os.path.expanduser(a.pass_file)):
+        fail_usage(f"--pass-file {a.pass_file} doesn't exist")
+    path = resolve_bundle(a.env, a.bundle)
+    a.bundle = a.bundle or ""  # empty = default folder (also in the hints below)
+    text = open(path).read()
+    blocks = [(m[1], m[0]) for m in PEM.finditer(text)]
+    certs = [b for t, b in blocks if t == "CERTIFICATE"]
+    keys = [(t, b) for t, b in blocks if "PRIVATE KEY" in t]
+    sess = boto3.Session(profile_name=cfg.profile(a.env))
+    acm = sess.client("acm", region_name=cfg.region)
+
+    print(f"{C['b']}Bundle{C['0']} {path}")
+    if not certs:
+        say("bad", f"no certificate in the file — is this the {SRC} PEM download (not the PFX)?")
+        return 1
+    leaf = certs[0]
+    L = info(leaf)
+    print(f"  certificate: {L['cn']}  serial {L['serial']}  expires {L['end']:%d %b %Y}  issuer {cn_of(L['issuer'])}")
+    dup = [c for c in certs[1:] if c.strip() == leaf.strip()]
+    inter, roots = [], []
+    for c in certs[1:]:
+        if c.strip() == leaf.strip():
+            continue
+        (roots if info(c)["self_signed"] else inter).append(c)
+    if dup:
+        say("warn", "the server certificate appears again after #1 (left out of the chain — this was the Sep mistake)")
+    say("ok" if inter else "bad", f"{len(inter)} intermediate(s) for the chain: {', '.join(info(c)['cn'] for c in inter) or 'none'}"
+        + (f"; {len(roots)} root left out" if roots else ""))
+    days = (L["end"] - dt.datetime.now(dt.timezone.utc)).days
+    say("bad" if days < 0 else "warn" if days < 30 else "ok", f"valid for {days} more days")
+    if L["cn"] != HOSTS[a.env][0]:
+        say("bad", f"this bundle is for {L['cn']}, but {a.env} is {HOSTS[a.env][0]} — wrong folder or environment? (cert-import list)")
+    if L["cn"] not in L["san"]:
+        say("warn", f"CN {L['cn']} not in SAN {L['san']}")
+
+    WORK = tempfile.mkdtemp(prefix="cert-import-")  # 0700
+    atexit.register(cleanup)
+    crt, chn, key = (os.path.join(WORK, n) for n in ("cert.pem", "chain.pem", "private.key"))
+    open(crt, "w").write(leaf)
+    open(chn, "w").write("".join(inter))
+    r = ossl("verify", "-untrusted", chn, crt, check=False)
+    say("ok" if r.returncode == 0 else "bad", "openssl verify with the chain: " + ("OK" if r.returncode == 0 else r.stdout.strip() or r.stderr.strip()))
+
+    # key
+    if not a.no_key:
+        if len(keys) != 1:
+            say("bad", f"expected 1 private key in the bundle, found {len(keys)}")
+        else:
+            ktype, kpem = keys[0]
+            kin = os.path.join(WORK, "in.key")
+            fd = os.open(kin, os.O_WRONLY | os.O_CREAT, 0o600)
+            os.write(fd, kpem.encode()); os.close(fd)
+            args = ["pkey", "-in", kin, "-out", key]
+            if "ENCRYPTED" in ktype:
+                pf = os.path.expanduser(a.pass_file) if a.pass_file else os.path.join(os.path.dirname(path), "pass.txt")
+                if os.path.isfile(pf):
+                    args += ["-passin", f"file:{pf}"]
+                else:
+                    print(f"  {C['dim']}no password file ({pf}); openssl will ask{C['0']}")
+            old = os.umask(0o077)
+            r = subprocess.run(["openssl", *args], capture_output=not ("-passin" not in args and "ENCRYPTED" in ktype), text=True)
+            os.umask(old)
+            subprocess.run(["shred", "-u", kin], capture_output=True)
+            if r.returncode or not os.path.isfile(key):
+                say("bad", "could not decrypt the private key (wrong password?)")
+            else:
+                same = pubhash(None, True, key) == pubhash(leaf)
+                say("ok" if same else "bad", "private key matches the certificate" if same else "private key does NOT match the certificate")
+
+    # ACM target
+    print(f"\n{C['b']}ACM{C['0']} {cfg.profile(a.env)}")
+    arn = a.arn
+    if not arn:
+        found = [c for p in acm.get_paginator("list_certificates").paginate(Includes={"keyTypes": [
+            "RSA_2048", "RSA_3072", "RSA_4096", "EC_prime256v1", "EC_secp384r1"]}) for c in p["CertificateSummaryList"]
+                 if c.get("Type") == "IMPORTED" and c["DomainName"] == L["cn"]]
+        if len(found) != 1:
+            say("bad", f"{len(found)} imported certificates for {L['cn']} in {cfg.profile(a.env)} — "
+                       + ("wrong environment for this bundle? (see: cert-import list)" if not found else "pick one with --arn"))
+            return 1
+        arn = found[0]["CertificateArn"]
+    d = acm.describe_certificate(CertificateArn=arn)["Certificate"]
+    cur_serial = d.get("Serial", "").replace(":", "").upper()
+    in_use = d.get("InUseBy", [])
+    print(f"  target  {arn}")
+    print(f"  now     {d['DomainName']}  serial {cur_serial}  expires {d['NotAfter']:%d %b %Y}  in use by {len(in_use)} load balancer(s)")
+    if d["DomainName"] != L["cn"]:
+        say("bad", f"ACM certificate is for {d['DomainName']}, the bundle for {L['cn']}")
+    if cur_serial == L["serial"]:
+        say("ok", "same certificate as in ACM: re-import (e.g. to fix the chain)")
+    elif L["end"] > d["NotAfter"]:
+        say("ok", f"renewal: new certificate expires later ({L['end']:%d %b %Y} > {d['NotAfter']:%d %b %Y})")
+    else:
+        say("bad", "bundle certificate is not newer than the one in ACM")
+    if not in_use:
+        say("warn", "the ACM certificate is not attached to any load balancer")
+
+    cmd = (f"aws acm import-certificate --profile {cfg.profile(a.env)} --region {cfg.region} --certificate-arn {arn} "
+           f"--certificate fileb://<cert> --private-key fileb://<key> --certificate-chain fileb://<chain>")
+    if failed:
+        print(f"\n{C['bad']}Checks failed — nothing imported.{C['0']} Fix the ✗ lines above "
+              f"(cert-import guide explains each check).")
+        return 1
+    if not a.do_import:
+        print(f"\n{C['ok']}All checks passed.{C['0']} Nothing was changed.")
+        if a.no_key:
+            print(f"  The key was not checked (--no-key). Run without --no-key to check it too.")
+        print(f"  To import, run:  cert-import {' '.join(x for x in (a.env, a.bundle) if x)} --import")
+        print(f"  {C['dim']}(it imports with the same files it just checked; plain AWS equivalent: {cmd}){C['0']}")
+        return 0
+
+    # import
+    print(f"\n{C['b']}Import{C['0']} {L['cn']} serial {L['serial']} over {arn} ({cfg.profile(a.env)})")
+    if a.env == "prod":
+        ans = input(f"  Type the domain ({L['cn']}) to import into PROD: ").strip()
+        ok = ans == L["cn"]
+    else:
+        ok = input("  Import now? [y/N] ").strip().lower() == "y"
+    if not ok:
+        print("  cancelled — nothing imported")
+        return 1
+    with open(crt, "rb") as f1, open(key, "rb") as f2, open(chn, "rb") as f3:
+        acm.import_certificate(CertificateArn=arn, Certificate=f1.read(), PrivateKey=f2.read(), CertificateChain=f3.read())
+    cleanup()
+
+    print(f"\n{C['b']}After import{C['0']}")
+    d = acm.describe_certificate(CertificateArn=arn)["Certificate"]
+    g = acm.get_certificate(CertificateArn=arn)
+    WORK = tempfile.mkdtemp(prefix="cert-import-")
+    crt, chn = os.path.join(WORK, "cert.pem"), os.path.join(WORK, "chain.pem")
+    open(crt, "w").write(g["Certificate"])
+    open(chn, "w").write(g.get("CertificateChain", ""))
+    say("ok" if d.get("Serial", "").replace(":", "").upper() == L["serial"] else "bad", f"ACM serial {d.get('Serial')} expires {d['NotAfter']:%d %b %Y}, status {d['Status']}")
+    subj = [info(m[0])["cn"] for m in PEM.finditer(g.get("CertificateChain", ""))]
+    say("ok" if subj and L["cn"] not in subj else "bad", f"chain in ACM: {', '.join(subj) or 'empty'}")
+    r = ossl("verify", "-untrusted", chn, crt, check=False)
+    say("ok" if r.returncode == 0 else "bad", "openssl verify: " + ("OK" if r.returncode == 0 else r.stdout.strip()))
+    say("ok" if d.get("InUseBy") else "warn", f"in use by {len(d.get('InUseBy', []))} load balancer(s)")
+    print(f"""
+{C['b']}Next{C['0']}
+  1. Check the site through {EDGE}:  curl -s -o /dev/null -w '%{{http_code}}\\n' https://{L['cn']}/
+  2. Remove the password file:        shred -u {os.path.join(os.path.dirname(path), 'pass.txt')}
+  3. Note it on the Jira ticket (renewal: new expiry date; re-import: chain corrected).""")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ClientError, BotoCoreError) as e:
+        print(f"AWS: {e}", file=sys.stderr)
+        sys.exit(2)
+    except RuntimeError as e:
+        print(e, file=sys.stderr)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        sys.exit(130)

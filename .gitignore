@@ -1,0 +1,11 @@
+config.env
+*.env
+!config.example.env
+*.pem
+*.key
+*.pfx
+*.p12
+pass.txt
+__pycache__/
+*.pyc
+.DS_Store

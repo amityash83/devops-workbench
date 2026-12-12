@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# ecs-wait: watch an ECS service deployment (names from the config) until it is done, and stop early
+# with the reason when it can't succeed.
+#
+#   ecs-wait <env> <service>                 # profile + cluster + region of <env>
+#                                            #   from ~/.config/workbench/config.env
+#   ecs-wait <env> <service> --timeout 30    # minutes (default 15)
+#   ecs-wait --cluster C --profile P [--region R] <service>   # any ECS service
+#
+#   env: one of ENVS in the config. --cluster/--profile/--region override the
+#   configured names (each one alone too); without <env>, --cluster and --profile
+#   are both needed. --region defaults to $AWS_REGION, else AWS_REGION from the config.
+#
+# Done (exit 0):  one deployment left, rolloutState COMPLETED, running == desired,
+#                 and every target of every target group of the service healthy.
+# Stops (exit 2): a new task was reported unhealthy in a target group, or stopped
+#                 by ECS, twice since the watch started (the deployment is looping;
+#                 it prints the target health reason, e.g. "Request timed out" =
+#                 security group), or the rollout FAILED.
+# Timeout (exit 1).
+set -euo pipefail
+
+usage() { sed -n '2,20p' "$(readlink -f "$0")" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+case "${1:-}" in -h|--help|help) usage 0 ;; esac
+_REGION_ENV=${AWS_REGION:-}
+. "$(dirname "$(readlink -f "$0")")/_cfg.sh"
+TIMEOUT_MIN=15 CLUSTER="" PROFILE="" REGION="" POS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --timeout) TIMEOUT_MIN="${2:?--timeout needs minutes}"; shift ;;
+    --cluster) CLUSTER="${2:?--cluster needs a name}"; shift ;;
+    --profile) PROFILE="${2:?--profile needs a name}"; shift ;;
+    --region)  REGION="${2:?--region needs a region}"; shift ;;
+    -h|--help) usage ;;
+    -*) echo "unknown option: $1" >&2; usage 2 ;;
+    *) POS+=("$1") ;;
+  esac
+  shift
+done
+
+case ${#POS[@]} in
+  2) ENV=${POS[0]} SVC=${POS[1]}
+     cfg_env_ok "$ENV"
+     # Configured naming, unless overridden.
+     CLUSTER=${CLUSTER:-$(cfg_pat ECS_CLUSTER_PATTERN "$ENV")}
+     PROFILE=${PROFILE:-$(cfg_pat AWS_PROFILE_PATTERN "$ENV")}
+     REGION=${REGION:-$AWS_REGION} ;;
+  1) ENV="" SVC=${POS[0]}
+     [ -n "$CLUSTER" ] && [ -n "$PROFILE" ] || { echo "without <env>, give --cluster and --profile" >&2; usage 2; }
+     REGION=${REGION:-${_REGION_ENV:-$AWS_REGION}} ;;
+  *) usage 2 ;;
+esac
+
+export AWS_PROFILE=$PROFILE AWS_REGION=$REGION
+START=$(date -u +%s)
+DEADLINE=$((START + TIMEOUT_MIN * 60))
+log() { printf '%s  %s\n' "$(date -u +%T)" "$*"; }
+
+svc_json() { aws ecs describe-services --cluster "$CLUSTER" --services "$SVC" --output json; }
+
+tg_health() {  # prints "<tg-name> <healthy>/<total> <non-healthy details>" per target group
+  for tg in "$@"; do
+    aws elbv2 describe-target-health --target-group-arn "$tg" --output json | python3 -c '
+import json, sys
+name = sys.argv[1].split("/")[1]
+t = json.load(sys.stdin)["TargetHealthDescriptions"]
+ok = [x for x in t if x["TargetHealth"]["State"] == "healthy"]
+bad = ["%s:%s %s (%s)" % (x["Target"]["Id"], x["Target"].get("Port"), x["TargetHealth"]["State"], x["TargetHealth"].get("Description", "")) for x in t if x["TargetHealth"]["State"] not in ("healthy", "draining")]
+print("%s %d/%d %s" % (name, len(ok), len(t), "; ".join(bad)))
+' "$tg"
+  done
+}
+
+J=$(svc_json)
+TGS=$(echo "$J" | python3 -c 'import json,sys; s=json.load(sys.stdin)["services"][0]; print(" ".join(l["targetGroupArn"] for l in s.get("loadBalancers",[])))')
+log "watching $SVC on $CLUSTER ($PROFILE, $REGION; timeout ${TIMEOUT_MIN} min); target groups: $(for t in $TGS; do printf '%s ' "$(echo $t | cut -d/ -f2)"; done)"
+
+while :; do
+  J=$(svc_json)
+  read -r NDEP STATE RUN DES FAILED TD < <(echo "$J" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)["services"][0]
+p = [d for d in s["deployments"] if d["status"] == "PRIMARY"][0]
+print(len(s["deployments"]), p.get("rolloutState", "-"), p["runningCount"], p["desiredCount"], p.get("failedTasks", 0), p["taskDefinition"].split("/")[-1])
+')
+  # Service events since the watch started that mean "this deployment can't work".
+  BADEVENTS=$(echo "$J" | python3 -c '
+import json, sys, datetime
+start = float(sys.argv[1])
+s = json.load(sys.stdin)["services"][0]
+for e in s["events"]:
+    t = datetime.datetime.fromisoformat(e["createdAt"]).timestamp()
+    m = e["message"]
+    if t >= start and (" is unhealthy in (target-group" in m or "failed container health checks" in m or "unable to place a task" in m):
+        print(m)
+' "$START")
+  NBAD=$(printf '%s' "$BADEVENTS" | grep -c . || true)
+  HEALTH=$(tg_health $TGS)
+  log "$TD: deployments=$NDEP rollout=$STATE running=$RUN/$DES failedTasks=$FAILED | $(echo "$HEALTH" | awk '{print $1" "$2}' | tr '\n' ' ')"
+
+  if [ "$STATE" = "FAILED" ]; then
+    log "STOP: rollout FAILED"; echo "$J" | python3 -c 'import json,sys; [print("   ",e["createdAt"][:19],e["message"]) for e in json.load(sys.stdin)["services"][0]["events"][:5]]'; exit 2
+  fi
+  if [ "$NBAD" -ge 2 ]; then
+    log "STOP: new tasks keep failing (the deployment is looping). Latest:"
+    printf '%s\n' "$BADEVENTS" | head -3 | sed 's/^/    /'
+    echo "$HEALTH" | awk 'NF>2' | sed 's/^/    target health: /'
+    echo "    'Request timed out' = the ALB can't reach the host port: check the ECS host security group allows that ALB."
+    echo "    The old tasks keep serving while this loops; fix the cause, ECS then completes by itself."
+    exit 2
+  fi
+  ALLOK=1
+  while read -r name ratio rest; do
+    [ -z "$name" ] && continue
+    h=${ratio%/*}; t=${ratio#*/}
+    { [ "$t" -gt 0 ] && [ "$h" -eq "$t" ]; } || ALLOK=0
+  done <<< "$HEALTH"
+  if [ "$NDEP" -eq 1 ] && [ "$STATE" = "COMPLETED" ] && [ "$RUN" -eq "$DES" ] && [ $ALLOK -eq 1 ]; then
+    log "DONE: $TD, $RUN/$DES running, every target group healthy ($(( ($(date -u +%s) - START) / 60 )) min)"
+    exit 0
+  fi
+  [ "$(date -u +%s)" -lt $DEADLINE ] || { log "TIMEOUT after ${TIMEOUT_MIN} min (still: deployments=$NDEP rollout=$STATE)"; exit 1; }
+  sleep 15
+done

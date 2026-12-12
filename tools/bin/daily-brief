@@ -1,0 +1,482 @@
+#!/usr/bin/python3 -I
+"""daily-brief: read-only facts for the morning brief (AWS + git). Changes nothing.
+
+  daily-brief                      # all envs (ENVS in the config), last 24h
+  daily-brief --envs preprod,prod  # some envs
+  daily-brief --since 3d           # event/branch window (m/h/d)
+  daily-brief --no-git | --no-aws | --no-github   # skip a part
+  daily-brief --json               # machine-readable
+
+AWS per env (profile, cluster and region from ~/.config/workbench/config.env):
+  * ECS services: running vs desired, deployments not COMPLETED / FAILED, problem events in window
+  * target groups of our load balancers (NAME_FILTER) with unhealthy targets
+  * CloudWatch alarms not OK (own names only: ALARM_PREFIX_PATTERN or containing NAME_FILTER)
+  * certificates on our load balancers expiring within --cert-days (default 45)
+  * RDS pending maintenance on our instances
+  * ECS host AMI: newest image (AMI_OWNER / AMI_NAME_FILTER) vs the cluster launch template
+    (ECS_ASG_PATTERN) vs the running hosts — flags a new CIS release or hosts not rolled yet
+Git (repo given by --repo, default IAC_REPO from the config):
+  * remote branches not merged into origin/main, active in --branch-days (default 21):
+    PR number (if any), ahead/behind, conflicts with main
+GitHub (token: GH_TOKEN / GITHUB_TOKEN, else GITHUB_TOKEN_FILE, mode 600; read-only token is enough):
+  * open PRs: author, draft, review requested from you, failing / running checks
+  * open "Terraform drift" issue
+  Without a token this part is skipped (no effect on the exit code). --no-github skips it.
+Own resources only (NAME_FILTER / ALARM_PREFIX_PATTERN): other workloads in shared accounts are skipped.
+
+Exit: 0 nothing needs attention, 1 something to look at, 2 problems (alarm, failed deploy, unhealthy).
+"""
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True  # keep the tools folder clean
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402  (~/.config/workbench/config.env)
+LTZ = cfg.tz  # display time zone (TIMEZONE)
+TZL = cfg.tzlabel
+UTC = dt.timezone.utc
+ENVS = cfg.envs
+CFG = Config(region_name=cfg.region, retries={"max_attempts": 6, "mode": "adaptive"})
+# "has stopped N running tasks" is normal during every deploy, so it is not a problem event by itself.
+BAD_EVENT = re.compile(r"unhealthy|failed|unable|error|rolling back|rollback|circuit breaker|insufficient", re.I)
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+
+def parse_since(s):
+    m = re.fullmatch(r"(\d+)([mhd])", s)
+    if not m:
+        sys.exit("--since: use like 30m, 24h, 3d")
+    n, u = int(m[1]), m[2]
+    return dt.timedelta(minutes=n) if u == "m" else dt.timedelta(hours=n) if u == "h" else dt.timedelta(days=n)
+
+
+def tlocal(t):
+    return t.astimezone(LTZ).strftime("%d %b %H:%M")
+
+
+def chunks(xs, n):
+    for i in range(0, len(xs), n):
+        yield xs[i:i + n]
+
+
+# ---------------------------------------------------------------- AWS
+def aws_env(env, since, cert_days):
+    out = {"env": env, "items": [], "summary": {}, "error": None}
+
+    def add(level, area, text):
+        out["items"].append({"level": level, "area": area, "text": text})
+
+    try:
+        s = boto3.Session(profile_name=cfg.profile(env))
+        ecs, elb, cw, acm, rds, ec2, asg = (s.client(x, config=CFG) for x in
+                                            ("ecs", "elbv2", "cloudwatch", "acm", "rds", "ec2", "autoscaling"))
+    except (BotoCoreError, ClientError) as e:
+        out["error"] = str(e)
+        return out
+    now = dt.datetime.now(UTC)
+    start = now - since
+    cluster = cfg.cluster(env)
+
+    # ECS services
+    try:
+        arns = [a for p in ecs.get_paginator("list_services").paginate(cluster=cluster) for a in p["serviceArns"]]
+        svcs = [sv for ch in chunks(arns, 10) for sv in ecs.describe_services(cluster=cluster, services=ch)["services"]]
+        healthy = 0
+        for sv in sorted(svcs, key=lambda x: x["serviceName"]):
+            name, des, run = sv["serviceName"], sv["desiredCount"], sv["runningCount"]
+            ok = True
+            if run < des:
+                add("bad", "ecs", f"{name}: running {run}/{des}")
+                ok = False
+            for d in sv.get("deployments", []):
+                st = d.get("rolloutState")
+                if st == "FAILED":
+                    add("bad", "ecs", f"{name}: deployment FAILED ({d.get('rolloutStateReason', '')[:120]})")
+                    ok = False
+                elif st == "IN_PROGRESS":
+                    age = now - d["createdAt"]
+                    lvl = "bad" if age > dt.timedelta(minutes=30) else "warn"
+                    add(lvl, "ecs", f"{name}: deployment in progress for {int(age.total_seconds() // 60)}m "
+                                    f"(failed tasks {d.get('failedTasks', 0)})")
+                    ok = False
+            bad_ev = [e for e in sv.get("events", []) if e["createdAt"] >= start and BAD_EVENT.search(e["message"])]
+            if bad_ev:
+                msg = re.sub(r"\(service [^)]*\)\s*", "", bad_ev[0]["message"])
+                msg = re.sub(r"\(task [0-9a-f]+\)", "(task …)", msg)
+                msg = re.sub(r"\(target-group arn:[^/]*targetgroup/([^/]+)/[^)]*\)", r"(\1)", msg)
+                msg = re.sub(r"\((?:instance i-[0-9a-f]+|port \d+)\)\s*", "", msg)
+                add("warn", "ecs", f"{name}: {len(bad_ev)} problem event(s) in window, latest {tlocal(bad_ev[0]['createdAt'])}: {msg[:160]}")
+                ok = False
+            healthy += ok
+        out["summary"]["services"] = f"{healthy}/{len(svcs)} clean"
+    except ClientError as e:
+        add("warn", "ecs", f"cluster {cluster}: {e.response['Error']['Code']}")
+
+    # Our load balancers: target health + certificates
+    our_lbs = []
+    try:
+        lbs = [lb for p in elb.get_paginator("describe_load_balancers").paginate() for lb in p["LoadBalancers"]]
+        our_lbs = [lb for lb in lbs if cfg.name_filter in lb["LoadBalancerName"].lower()]
+        unhealthy = 0
+        tgs = [tg for lb in our_lbs for p in elb.get_paginator("describe_target_groups").paginate(
+            LoadBalancerArn=lb["LoadBalancerArn"]) for tg in p["TargetGroups"]]
+        seen = set()
+        for tg in tgs:
+            if tg["TargetGroupArn"] in seen:
+                continue
+            seen.add(tg["TargetGroupArn"])
+            th = elb.describe_target_health(TargetGroupArn=tg["TargetGroupArn"])["TargetHealthDescriptions"]
+            bad = [t for t in th if t["TargetHealth"]["State"] not in ("healthy", "draining", "initial")]
+            if bad:
+                unhealthy += 1
+                reasons = sorted({t["TargetHealth"].get("Reason", t["TargetHealth"]["State"]) for t in bad})
+                add("bad", "targets", f"{tg['TargetGroupName']}: {len(bad)}/{len(th)} not healthy ({', '.join(reasons)})")
+        out["summary"]["target_groups"] = f"{len(seen) - unhealthy}/{len(seen)} healthy"
+
+        cert_arns = set()
+        for lb in our_lbs:
+            for li in elb.describe_listeners(LoadBalancerArn=lb["LoadBalancerArn"])["Listeners"]:
+                if li.get("Protocol") != "HTTPS":
+                    continue
+                for p in elb.get_paginator("describe_listener_certificates").paginate(ListenerArn=li["ListenerArn"]):
+                    cert_arns.update(c["CertificateArn"] for c in p["Certificates"])
+        soonest = None
+        for arn in sorted(cert_arns):
+            if ":acm:" not in arn:
+                continue
+            c = acm.describe_certificate(CertificateArn=arn)["Certificate"]
+            na = c.get("NotAfter")
+            if not na:
+                continue
+            days = (na - now).days
+            soonest = days if soonest is None else min(soonest, days)
+            renew = c.get("RenewalEligibility") == "ELIGIBLE" and c["Type"] != "IMPORTED"
+            if c["Type"] == "IMPORTED":  # chain must hold the intermediate(s), never the leaf itself
+                g = acm.get_certificate(CertificateArn=arn)
+                norm = lambda x: re.sub(r"\s+", "", x or "")
+                chain = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", g.get("CertificateChain", ""), re.S)
+                if not chain:
+                    add("bad", "cert", f"{c['DomainName']}: imported without a certificate chain (intermediate missing)")
+                elif any(norm(x) == norm(g["Certificate"]) for x in chain):
+                    add("bad", "cert", f"{c['DomainName']}: chain contains the server certificate itself, not the "
+                                       f"intermediate — re-import with the correct chain (cert-renewal)")
+            if days <= cert_days:
+                lvl = "bad" if days <= 20 or (c["Type"] == "IMPORTED" and days <= 30) else "warn"
+                how = "auto-renews" if renew else "manual renewal (imported)" if c["Type"] == "IMPORTED" else c["Type"]
+                add(lvl, "cert", f"{c['DomainName']}: expires {na.astimezone(LTZ):%d %b %Y} ({days} days, {how})")
+        if soonest is not None:
+            out["summary"]["certificates"] = f"{len(cert_arns)} on our LBs, soonest in {soonest} days"
+    except ClientError as e:
+        add("warn", "targets", f"load balancers: {e.response['Error']['Code']}")
+
+    # Alarms (our names only)
+    try:
+        alarms = [a for st in ("ALARM", "INSUFFICIENT_DATA")
+                  for p in cw.get_paginator("describe_alarms").paginate(StateValue=st)
+                  for a in p["MetricAlarms"] + p.get("CompositeAlarms", [])]
+        mine = [a for a in alarms if a["AlarmName"].startswith(cfg.alarm_prefix(env)) or cfg.name_filter in a["AlarmName"].lower()]
+        for a in sorted(mine, key=lambda x: (x["StateValue"], x["AlarmName"])):
+            since_t = a.get("StateUpdatedTimestamp")
+            if a["StateValue"] == "ALARM":
+                add("bad", "alarm", f"{a['AlarmName']} in ALARM since {tlocal(since_t)}")
+            else:
+                add("dim", "alarm", f"{a['AlarmName']} INSUFFICIENT_DATA since {tlocal(since_t)}")
+        n_alarm = sum(a["StateValue"] == "ALARM" for a in mine)
+        out["summary"]["alarms"] = f"{n_alarm} in ALARM"
+    except ClientError as e:
+        add("warn", "alarm", f"alarms: {e.response['Error']['Code']}")
+
+    # RDS pending maintenance (our instances): one line per env; warn only when AWS has set a date
+    try:
+        pend, dated = [], []
+        for p in rds.get_paginator("describe_pending_maintenance_actions").paginate():
+            for r in p["PendingMaintenanceActions"]:
+                rid = r["ResourceIdentifier"].split(":")[-1]
+                if cfg.name_filter not in rid.lower():
+                    continue
+                for a in r["PendingMaintenanceActionDetails"]:
+                    when = a.get("ForcedApplyDate") or a.get("AutoAppliedAfterDate") or a.get("CurrentApplyDate")
+                    if when and (when - now).days <= 14:
+                        dated.append(f"{rid} {a['Action']} on {when.astimezone(LTZ):%d %b}")
+                    else:
+                        pend.append(f"{rid} {a['Action']}")
+        for d in dated:
+            add("warn", "rds", f"maintenance scheduled: {d}")
+        if pend:
+            add("dim", "rds", f"optional maintenance pending (no date): {', '.join(sorted(pend))}")
+    except ClientError as e:
+        add("dim", "rds", f"rds maintenance: {e.response['Error']['Code']}")
+
+    # ECS host AMI: newest CIS image vs the cluster's launch template vs the running hosts
+    if cfg.raw.get("AMI_OWNER") and cfg.raw.get("AMI_NAME_FILTER") and cfg.raw.get("ECS_ASG_PATTERN"):
+        try:
+            ami_check(env, ec2, asg, add, out)
+        except ClientError as e:
+            add("dim", "ami", f"ami check: {e.response['Error']['Code']}")
+    return out
+
+
+def ami_label(img):
+    m = re.search(r"\bv(\d+(?:\.\d+)*)\b", img.get("Name", ""))
+    return (f"v{m[1]}" if m else img["ImageId"]) + f" ({img['CreationDate'][:10]})"
+
+
+def ami_check(env, ec2, asg, add, out):
+    imgs = ec2.describe_images(Owners=[cfg.get("AMI_OWNER")],
+                               Filters=[{"Name": "name", "Values": [cfg.get("AMI_NAME_FILTER")]}])["Images"]
+    if not imgs:
+        add("dim", "ami", "no image matches AMI_OWNER / AMI_NAME_FILTER")
+        return
+    newest = max(imgs, key=lambda i: i["CreationDate"])
+    known = {i["ImageId"]: i for i in imgs}
+    name = cfg.get("ECS_ASG_PATTERN", env=env)
+    g = asg.describe_auto_scaling_groups(AutoScalingGroupNames=[name])["AutoScalingGroups"]
+    if not g:
+        add("dim", "ami", f"Auto Scaling group {name} not found")
+        return
+    g = g[0]
+    lt = g.get("LaunchTemplate") or g.get("MixedInstancesPolicy", {}).get("LaunchTemplate", {}).get("LaunchTemplateSpecification", {})
+    ver = lt.get("Version", "$Default")
+    ltv = ec2.describe_launch_template_versions(LaunchTemplateId=lt["LaunchTemplateId"], Versions=[ver])["LaunchTemplateVersions"][0]
+    lt_img = ltv["LaunchTemplateData"].get("ImageId")
+    ids = [i["InstanceId"] for i in g.get("Instances", [])]
+    host_imgs = set()
+    if ids:
+        for r in ec2.describe_instances(InstanceIds=ids)["Reservations"]:
+            host_imgs.update(i["ImageId"] for i in r["Instances"])
+    missing = [i for i in host_imgs | {lt_img} if i and i not in known]
+    if missing:
+        known.update({i["ImageId"]: i for i in ec2.describe_images(ImageIds=missing)["Images"]})
+    lab = lambda i: ami_label(known[i]) if i in known else str(i)
+    hosts = ", ".join(sorted(lab(i) for i in host_imgs)) or "no hosts"
+    out["summary"]["ami"] = f"hosts {hosts}"
+    if lt_img != newest["ImageId"]:
+        add("warn", "ami", f"new CIS AMI {ami_label(newest)} available; launch template on {lab(lt_img)} "
+                           f"(plan/apply the ECS cluster stack, then roll-ecs-hosts {env})")
+    if host_imgs - {lt_img}:
+        add("warn", "ami", f"hosts on {hosts}, launch template v{ltv['VersionNumber']} uses {lab(lt_img)} "
+                           f"— roll-ecs-hosts {env}")
+
+
+# ---------------------------------------------------------------- git
+def git(repo, *args, check=True):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if check and r.returncode:
+        raise RuntimeError(r.stderr.strip())
+    return r
+
+
+def git_part(repo, branch_days):
+    out = {"items": [], "summary": {}, "error": None}
+    try:
+        git(repo, "fetch", "-q", "--prune", "origin")
+        prs = {}
+        for line in git(repo, "ls-remote", "origin", "refs/pull/*/head").stdout.splitlines():
+            sha, ref = line.split("\t")
+            prs.setdefault(sha, []).append(int(ref.split("/")[2]))
+        cutoff = (dt.datetime.now(UTC) - dt.timedelta(days=branch_days)).timestamp()
+        fmt = "%(refname:short)\t%(objectname)\t%(committerdate:unix)\t%(authoremail)"
+        rows = git(repo, "for-each-ref", f"--format={fmt}", "--no-merged", "origin/main", "refs/remotes/origin").stdout
+        me = git(repo, "config", "user.email", check=False).stdout.strip().lower()
+        for line in sorted(rows.splitlines(), key=lambda l: -int(l.split("\t")[2])):
+            ref, sha, ts, email = line.split("\t")
+            if ref in ("origin/HEAD", "origin") or ref.startswith("origin/pr/") or int(ts) < cutoff:
+                continue
+            ahead, behind = git(repo, "rev-list", "--left-right", "--count", f"{sha}...origin/main").stdout.split()
+            if ahead == "0":
+                continue
+            mt = git(repo, "merge-tree", "--write-tree", "--name-only", "origin/main", sha, check=False)
+            conflict = mt.returncode == 1
+            files = [l for l in mt.stdout.splitlines()[1:] if l and not l.startswith(("Auto-merging", "CONFLICT"))] if conflict else []
+            pr = ",".join(f"#{n}" for n in sorted(prs.get(sha, []))) or "no PR"
+            mine = me and email.strip("<>").lower() == me
+            age = dt.datetime.fromtimestamp(int(ts), UTC)
+            text = (f"{ref.removeprefix('origin/')} ({pr}{', mine' if mine else ''}): +{ahead}/-{behind} vs main, "
+                    f"last commit {tlocal(age)}")
+            if conflict:
+                text += f", CONFLICTS: {', '.join(files[:4]) or 'yes'}"
+            lvl = "warn" if conflict or int(behind) > 20 else "info"
+            out["items"].append({"level": lvl, "area": "branch", "text": text, "mine": bool(mine), "pr": pr})
+        out["summary"]["open_branches"] = len(out["items"])
+        head = git(repo, "log", "-1", "--format=%h %cs %s", "origin/main").stdout.strip()
+        out["summary"]["main"] = head
+    except (RuntimeError, OSError) as e:
+        m = re.search(r"IP allow list enabled,\s+and\s+([\d.]+)", str(e))
+        out["error"] = (f"git fetch: GitHub IP allow list blocks this machine ({m[1]}) — connect the VPN / allowed network"
+                        if m else str(e))
+    return out
+
+
+# ---------------------------------------------------------------- GitHub
+def gh_token():
+    t = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if t:
+        return t.strip(), None
+    f = cfg.get("GITHUB_TOKEN_FILE", "~/.config/workbench/github-token")
+    if not os.path.isfile(f):
+        return None, None
+    if os.stat(f).st_mode & 0o077:
+        return None, f"{f} is readable by others — chmod 600 {f}"
+    return open(f).read().strip(), None
+
+
+def github_part(repo):
+    import urllib.error
+    import urllib.request
+    out = {"items": [], "summary": {}, "error": None, "skipped": None}
+    tok, err = gh_token()
+    if not tok:
+        out["skipped"] = err or "no token (GH_TOKEN / GITHUB_TOKEN or GITHUB_TOKEN_FILE)"
+        return out
+    try:
+        url = git(repo, "remote", "get-url", "origin").stdout.strip()
+        slug = re.sub(r"\.git$", "", re.sub(r"^(?:git@github\.com:|https://github\.com/)", "", url))
+    except RuntimeError as e:
+        out["error"] = str(e)
+        return out
+
+    def api(path):
+        req = urllib.request.Request(f"https://api.github.com{path}", headers={
+            "Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "daily-brief"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+
+    try:
+        me = api("/user")["login"]
+        pulls = api(f"/repos/{slug}/pulls?state=open&per_page=50")
+        for pr in pulls:
+            n, title, author = pr["number"], pr["title"], pr["user"]["login"]
+            mine = author == me
+            asked = me in [u["login"] for u in pr.get("requested_reviewers", [])]
+            runs = api(f"/repos/{slug}/commits/{pr['head']['sha']}/check-runs?per_page=100")["check_runs"]
+            failed = sorted({r["name"] for r in runs if r.get("conclusion") in ("failure", "timed_out", "action_required", "startup_failure")})
+            pending = sum(r["status"] != "completed" for r in runs)
+            bits = [f"#{n} {title[:70]}", f"by {'me' if mine else author}"]
+            if pr.get("draft"):
+                bits.append("draft")
+            if asked:
+                bits.append("REVIEW REQUESTED from me")
+            if failed:
+                bits.append(f"FAILING: {', '.join(failed[:3])}")
+            elif pending:
+                bits.append(f"{pending} check(s) running")
+            elif runs:
+                bits.append("checks green")
+            lvl = "warn" if asked or (failed and mine) else "info"
+            out["items"].append({"level": lvl, "area": "pr", "text": " · ".join(bits), "mine": mine})
+        out["summary"]["open_prs"] = len(pulls)
+        issues = api(f"/repos/{slug}/issues?state=open&per_page=50")
+        drift = [i for i in issues if "pull_request" not in i and i["title"].lower().startswith("terraform drift")]
+        for i in drift:
+            upd = dt.datetime.fromisoformat(i["updated_at"].replace("Z", "+00:00"))
+            out["items"].append({"level": "warn", "area": "drift", "text": f"#{i['number']} {i['title']} (updated {tlocal(upd)})"})
+        if not drift:
+            out["summary"]["drift"] = "no open drift issue"
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        msg = json.loads(body).get("message", body) if body.startswith("{") else body
+        if "IP allow list" in msg:
+            msg = "GitHub IP allow list blocks this machine — connect the VPN / allowed network"
+        elif e.code == 401:
+            msg = "token rejected (expired or revoked?)"
+        out["error"] = f"GitHub API {e.code}: {msg[:200]}"
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+        out["error"] = f"GitHub API: {e}"
+    return out
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--envs", default=",".join(ENVS))
+    ap.add_argument("--since", default="24h")
+    ap.add_argument("--cert-days", type=int, default=45)
+    ap.add_argument("--branch-days", type=int, default=21)
+    ap.add_argument("--repo", default=cfg.repo)
+    ap.add_argument("--no-git", action="store_true")
+    ap.add_argument("--no-aws", action="store_true")
+    ap.add_argument("--no-github", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    envs = [e.strip() for e in a.envs.split(",") if e.strip()]
+    for e in envs:
+        if e not in ENVS:
+            sys.exit(f"unknown env {e}; use {', '.join(ENVS)}")
+    since = parse_since(a.since)
+
+    res = {"generated": dt.datetime.now(LTZ).isoformat(timespec="minutes"), "window": a.since, "aws": [], "git": None}
+    with cf.ThreadPoolExecutor(max_workers=5) as ex:
+        futs = {} if a.no_aws else {ex.submit(aws_env, e, since, a.cert_days): e for e in envs}
+        gfut = None if a.no_git else ex.submit(git_part, a.repo, a.branch_days)
+        hfut = None if a.no_github else ex.submit(github_part, a.repo)
+        res["aws"] = sorted((f.result() for f in futs), key=lambda r: envs.index(r["env"]))
+        res["git"] = gfut.result() if gfut else None
+        res["github"] = hfut.result() if hfut else None
+
+    levels = [i["level"] for r in res["aws"] for i in r["items"]] + \
+             ([i["level"] for i in res["git"]["items"]] if res["git"] else []) + \
+             ([i["level"] for i in res["github"]["items"]] if res["github"] else [])
+    errors = [r for r in res["aws"] if r["error"]] + ([res["git"]] if res["git"] and res["git"]["error"] else []) + \
+             ([res["github"]] if res["github"] and res["github"]["error"] else [])
+    rc = 2 if "bad" in levels else 1 if ("warn" in levels or errors) else 0
+    res["exit"] = rc
+
+    if a.json:
+        print(json.dumps(res, indent=1, default=str))
+        return rc
+
+    mark = {"bad": C["bad"] + "✗", "warn": C["warn"] + "!", "info": "•", "dim": C["dim"] + "·"}
+    print(f"{C['b']}Daily brief{C['0']} — {res['generated']} {TZL}, window {a.since}")
+    for r in res["aws"]:
+        summ = "; ".join(f"{k} {v}" for k, v in r["summary"].items())
+        print(f"\n{C['b']}{r['env']}{C['0']}  {C['dim']}{summ}{C['0']}")
+        if r["error"]:
+            print(f"  {C['warn']}! cannot read account: {r['error'][:200]}{C['0']}")
+        if not r["items"] and not r["error"]:
+            print(f"  {C['ok']}✓ nothing to report{C['0']}")
+        for i in r["items"]:
+            print(f"  {mark[i['level']]} [{i['area']}] {i['text']}{C['0']}")
+    g = res["git"]
+    if g:
+        print(f"\n{C['b']}git{C['0']}  {C['dim']}main: {g['summary'].get('main', '?')}{C['0']}")
+        if g["error"]:
+            print(f"  {C['warn']}! {g['error'][:200]}{C['0']}")
+        elif not g["items"]:
+            print(f"  {C['ok']}✓ no active unmerged branches{C['0']}")
+        for i in g["items"]:
+            print(f"  {mark[i['level']]} {i['text']}{C['0']}")
+    h = res["github"]
+    if h:
+        print(f"\n{C['b']}github{C['0']}  {C['dim']}{'; '.join(f'{k} {v}' for k, v in h['summary'].items())}{C['0']}")
+        if h["skipped"]:
+            print(f"  {C['dim']}· not checked: {h['skipped']}{C['0']}")
+        if h["error"]:
+            print(f"  {C['warn']}! {h['error']}{C['0']}")
+        for i in h["items"]:
+            print(f"  {mark[i['level']]} [{i['area']}] {i['text']}{C['0']}")
+    print(f"\n{C['dim']}exit {rc} (0 clear, 1 look, 2 problems){C['0']}")
+    return rc
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,0 +1,207 @@
+#!/usr/bin/python3 -I
+"""tf-plan-many: terraform plan for several stacks in parallel, one summary line each. Read-only.
+
+  tf-plan-many --envs dev,staging,preprod foundation/rds/app-rds      # same stack in several envs
+  tf-plan-many --envs all foundation/alb/public-alb                    # all ENVS from the config
+  tf-plan-many <stack-dir> [<stack-dir> ...]                           # explicit folders (any env)
+  tf-plan-many --envs staging ecs-services/api-svc --var image_number=123
+  tf-plan-many ... --show          # also print the changed resources per stack
+  tf-plan-many ... --full          # also print the whole plan output per stack
+
+With --envs, each path is relative to that env's LIVE_DIR (config). Without it, paths are folders
+(absolute or relative); the env (and so the AWS profile) is found from the LIVE_DIR they sit under.
+
+ECS service stacks (a variable "image_number" without a value): the live image tag is used — from
+the running ECS service, else the latest task definition <name>-td / <name> — so the plan shows
+infrastructure changes only. --var image_number=N overrides it for every stack.
+
+Plans run with -lock=false and are NOT saved (nothing to apply from here; use plan-service or a
+normal plan in the folder to apply). inits run one at a time (shared plugin cache), plans in parallel.
+Pinned git::https://github.com/ modules are fetched over SSH when GIT_MODULES_OVER_SSH=1 (this run only).
+
+Exit: 0 all "No changes", 1 at least one stack has changes, 2 at least one stack failed.
+"""
+import argparse
+import concurrent.futures as cf
+import os
+import re
+import subprocess
+import sys
+import threading
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+INIT_LOCK = threading.Lock()
+
+
+def env_of(path):
+    path = os.path.realpath(path)
+    for e in cfg.envs:
+        base = os.path.realpath(cfg.live_dir(e))
+        if path == base or path.startswith(base + os.sep):
+            return e
+    return None
+
+
+def needs_image(d):
+    vt = os.path.join(d, "variables.tf")
+    if not os.path.isfile(vt) or not re.search(r'variable\s+"image_number"', open(vt).read()):
+        return False
+    tv = os.path.join(d, "terraform.tfvars")
+    return not (os.path.isfile(tv) and re.search(r'^\s*image_number\s*=', open(tv).read(), re.M))
+
+
+def live_tag(env, d):
+    """Image tag running now for an ECS stack: service -> task definition -> family <name>-td / <name>."""
+    import boto3
+    from botocore.exceptions import BotoCoreError, ClientError
+    names = [os.path.basename(d)]
+    tv = os.path.join(d, "terraform.tfvars")
+    if os.path.isfile(tv):
+        names += re.findall(r'^\s*(?:service_name|name)\s*=\s*"([^"]+)"', open(tv).read(), re.M)
+    names = list(dict.fromkeys(names))
+    try:
+        ecs = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region).client("ecs")
+        td = None
+        svcs = ecs.describe_services(cluster=cfg.cluster(env), services=names[:10])["services"]
+        act = [s for s in svcs if s["status"] == "ACTIVE"]
+        if act:
+            td = act[0]["taskDefinition"]
+        else:
+            for fam in [f"{n}-td" for n in names] + names:
+                try:
+                    td = ecs.describe_task_definition(taskDefinition=fam)["taskDefinition"]["taskDefinitionArn"]
+                    break
+                except ClientError:
+                    continue
+        if not td:
+            return None, "no running service or task definition found"
+        img = ecs.describe_task_definition(taskDefinition=td)["taskDefinition"]["containerDefinitions"][0]["image"]
+        return img.rsplit(":", 1)[-1], td.rsplit("/", 1)[-1]
+    except (BotoCoreError, ClientError) as e:
+        return None, str(e)[:160]
+
+
+def run(cmd, cwd, env):
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+
+
+KNOWN = [
+    (r"IP allow list enabled,\s+and\s+([\d.]+)\s+is\s+not\s+permitted", r"GitHub IP allow list blocks this machine (\1) — connect the VPN / allowed network"),
+    (r"Permission\s+denied\s+\(publickey\)", "GitHub SSH key not accepted (ssh -T git@github.com)"),
+    (r"Token has expired|ExpiredToken|SSO session .* expired|refresh failed", "AWS SSO expired — aws sso login --profile {profile}"),
+    (r"Backend configuration changed|Backend initialization required", "backend changed — run terraform init -reconfigure in the folder"),
+]
+
+
+def first_error(text, profile=""):
+    for pat, msg in KNOWN:
+        m = re.search(pat, text)
+        if m:
+            return m.expand(msg).replace("{profile}", profile)
+    lines = [l.strip() for l in re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines()]
+    for i, l in enumerate(lines):
+        if l.startswith("Error:") or l.startswith("│ Error:"):
+            msg = l.lstrip("│ ").strip()
+            nxt = next((x.lstrip("│ ").strip() for x in lines[i + 1:i + 6] if x.lstrip("│ ").strip()), "")
+            return f"{msg} {('— ' + nxt) if nxt and not nxt.startswith('with ') and not nxt.startswith('on ') else ''}".strip()
+    return next((l for l in reversed(lines) if l), "unknown error")[:200]
+
+
+def plan_one(label, env, d, extra_vars, show, full):
+    res = {"label": label, "env": env, "dir": d, "status": "error", "line": "", "detail": ""}
+    if not os.path.isdir(d):
+        res["line"] = f"no such folder: {d}"
+        return res
+    penv = dict(os.environ, AWS_PROFILE=cfg.profile(env), AWS_REGION=cfg.region, TF_IN_AUTOMATION="1", TF_INPUT="0")
+    penv.pop("AWS_DEFAULT_PROFILE", None)
+    if cfg.get("GIT_MODULES_OVER_SSH", "0") == "1":
+        penv.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="url.git@github.com:.insteadOf",
+                    GIT_CONFIG_VALUE_0="https://github.com/")
+    vars_ = list(extra_vars)
+    note = ""
+    if needs_image(d) and not any(v.startswith("image_number=") for v in vars_):
+        tag, info = live_tag(env, d)
+        if not tag:
+            res["line"] = f"image_number: {info} — pass --var image_number=N"
+            return res
+        vars_.append(f"image_number={tag}")
+        note = f" {C['dim']}(image {tag}){C['0']}"
+    with INIT_LOCK:
+        r = run(["terraform", "init", "-input=false", "-no-color"], d, penv)
+    if r.returncode:
+        res["line"] = "init failed: " + first_error(r.stdout + r.stderr, penv["AWS_PROFILE"])
+        return res
+    cmd = ["terraform", "plan", "-input=false", "-no-color", "-lock=false", "-detailed-exitcode"]
+    cmd += [f"-var={v}" for v in vars_]
+    r = run(cmd, d, penv)
+    out = r.stdout + r.stderr
+    if full:
+        res["detail"] = out
+    if r.returncode == 0:
+        res["status"], res["line"] = "clean", "No changes" + note
+    elif r.returncode == 2:
+        m = re.search(r"^Plan: .*$", out, re.M)
+        res["status"] = "changes"
+        res["line"] = (m[0] if m else "changes (outputs only)") + note
+        if re.search(r"must be replaced|will be destroyed", out):
+            res["line"] += f"  {C['bad']}DESTROY/REPLACE{C['0']}"
+        if show and not full:
+            res["detail"] = "\n".join(re.findall(r"^\s*# (.+?)$", out, re.M))
+    else:
+        res["line"] = first_error(out, penv["AWS_PROFILE"])
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stacks", nargs="+")
+    ap.add_argument("--envs", help="comma list or 'all'; paths are then relative to each env's LIVE_DIR")
+    ap.add_argument("--var", action="append", default=[], help="KEY=VALUE passed to every plan")
+    ap.add_argument("--show", action="store_true", help="list the changed resources")
+    ap.add_argument("--full", action="store_true", help="print the full plan output")
+    ap.add_argument("-j", "--jobs", type=int, default=4)
+    a = ap.parse_args()
+
+    jobs = []
+    if a.envs:
+        envs = list(cfg.envs) if a.envs == "all" else [cfg.check_env(e.strip()) for e in a.envs.split(",") if e.strip()]
+        for s in a.stacks:
+            for e in envs:
+                jobs.append((f"{e}:{s.strip('/')}", e, os.path.join(cfg.live_dir(e), s)))
+    else:
+        for s in a.stacks:
+            d = os.path.abspath(s)
+            e = env_of(d)
+            if not e:
+                sys.exit(f"{s}: not under any LIVE_DIR in the config; use --envs or a path inside one")
+            rel = os.path.relpath(os.path.realpath(d), os.path.realpath(cfg.live_dir(e)))
+            jobs.append((f"{e}:{rel}", e, d))
+
+    w = max(len(j[0]) for j in jobs)
+    mark = {"clean": C["ok"] + "✓", "changes": C["warn"] + "~", "error": C["bad"] + "✗"}
+    results = {}
+    with cf.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
+        futs = {ex.submit(plan_one, *j, a.var, a.show, a.full): j[0] for j in jobs}
+        for f in cf.as_completed(futs):
+            results[futs[f]] = f.result()
+    for label, *_ in jobs:  # print in the order given
+        r = results[label]
+        print(f"{mark[r['status']]} {label:<{w}}{C['0']}  {r['line']}")
+        if r["detail"]:
+            for l in r["detail"].rstrip().splitlines():
+                print(f"    {C['dim']}{l}{C['0']}")
+    st = [r["status"] for r in results.values()]
+    return 2 if "error" in st else 1 if "changes" in st else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

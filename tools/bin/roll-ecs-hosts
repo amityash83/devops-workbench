@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# roll-ecs-hosts: replace every ECS host that is not on the ASG's latest launch
+# template version, in ONE batch: surge all new hosts, verify them, drain all
+# old hosts together, terminate them. Same safety rules as a one-host-at-a-time
+# rolling replacement, but one round for all hosts.
+#
+#   roll-ecs-hosts dev              # dry run: show what it would do
+#   roll-ecs-hosts dev --apply      # do it (asks before drain and before terminate)
+#   roll-ecs-hosts dev --apply --yes  # no prompts
+#   --final-max N   ASG max to leave at the end (default: current max). Use the
+#                   tfvars value, e.g. 4 for dev, if max was raised by hand.
+#
+# Safe because every service runs with minimumHealthyPercent=100 /
+# maximumPercent=200: when a host drains, ECS starts the replacement task on an
+# ACTIVE host first and stops the old one only after it is healthy.
+# Stops (old hosts untouched) if any new host fails its checks.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+roll-ecs-hosts: replace every ECS host that is not on the latest launch
+template version (after a cluster change, e.g. new user_data or AMI).
+
+Usage:
+  roll-ecs-hosts <env> [--apply] [--yes] [--final-max N]
+  roll-ecs-hosts -h | --help
+
+  env            one of ENVS in ~/.config/workbench/config.env (dev | staging | preprod | prod)
+  (no option)    DRY RUN: shows old/new hosts, the plan and service counts; changes nothing
+  --apply        do it: surge new hosts, verify, drain the old ones, terminate them
+                 (asks before each step)
+  --yes          with --apply: no prompts
+  --final-max N  ASG max to leave at the end (default: the current max); use the
+                 tfvars value if max was raised by hand
+
+Examples:
+  roll-ecs-hosts preprod                    # dry run
+  roll-ecs-hosts preprod --apply            # roll, with prompts
+  roll-ecs-hosts dev --apply --final-max 4
+
+Always uses the AWS profile of <env> from the config (AWS_PROFILE_PATTERN; an AWS_PROFILE
+in the shell is ignored; override with ROLL_AWS_PROFILE), region AWS_REGION.
+Before anything else it checks: the profile's account is <env>'s account (ACCOUNT_<env>),
+the cluster (ECS_CLUSTER_PATTERN) is ACTIVE, and every ASG host is registered in it.
+Stops before starting if a service is not at its desired count, and leaves the
+old hosts untouched if any new host fails its checks.
+EOF
+}
+
+case "${1:-}" in
+  -h|--help|help) usage; exit 0 ;;
+  "") usage >&2; exit 2 ;;
+  -*) echo "the environment comes first, e.g. roll-ecs-hosts dev --apply" >&2; echo >&2; usage >&2; exit 2 ;;
+esac
+. "$(dirname "$(readlink -f "$0")")/_cfg.sh"
+cfg_env_ok "$1"; ENV=$1; shift
+apply=0; yes=0; final_max=""
+while [ $# -gt 0 ]; do case "$1" in
+  --apply) apply=1 ;; --yes) yes=1 ;;
+  --final-max)
+    [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "--final-max needs a number" >&2; exit 2; }
+    final_max=$2; shift ;;
+  -h|--help) usage; exit 0 ;;
+  *) echo "unknown option '$1' (a dry run needs no option; use --apply to roll)" >&2; echo >&2; usage >&2; exit 2 ;;
+  esac; shift; done
+
+CLUSTER=$(cfg_pat ECS_CLUSTER_PATTERN "$ENV")
+ASG=$(cfg_pat ECS_ASG_PATTERN "$ENV")
+ENV_PROFILE=$(cfg_pat AWS_PROFILE_PATTERN "$ENV")
+# Always the env's own profile: an AWS_PROFILE left over in the shell (e.g. staging)
+# would otherwise point the script at the wrong account. Override with ROLL_AWS_PROFILE.
+if [ -n "${AWS_PROFILE:-}" ] && [ "$AWS_PROFILE" != "${ROLL_AWS_PROFILE:-$ENV_PROFILE}" ]; then
+  echo "note: ignoring AWS_PROFILE=$AWS_PROFILE from the shell; using ${ROLL_AWS_PROFILE:-$ENV_PROFILE}" >&2
+fi
+export AWS_PROFILE=${ROLL_AWS_PROFILE:-$ENV_PROFILE} AWS_REGION
+# ---- identity checks: right account, right cluster, ASG feeds that cluster -------
+WANT=$(cfg_env ACCOUNT "$ENV")
+GOT=$(aws sts get-caller-identity --query Account --output text 2>/dev/null) \
+  || { echo "cannot call AWS with profile $AWS_PROFILE (logged in? aws sso login --profile $AWS_PROFILE)" >&2; exit 1; }
+[ "$GOT" = "$WANT" ] || { echo "STOP: profile $AWS_PROFILE is account $GOT, but $ENV is $WANT" >&2; exit 1; }
+CSTATUS=$(aws ecs describe-clusters --clusters "$CLUSTER" --query 'clusters[0].status' --output text 2>/dev/null || true)
+[ "$CSTATUS" = ACTIVE ] || { echo "STOP: cluster $CLUSTER not ACTIVE in account $GOT (status: ${CSTATUS:-none})" >&2; exit 1; }
+# Fail clearly if the ASG isn't there (wrong account/profile, or a renamed ASG).
+aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query 'AutoScalingGroups[0].AutoScalingGroupName' --output text 2>/dev/null | grep -qx "$ASG" \
+  || { echo "ASG $ASG not found with profile $AWS_PROFILE (logged in? aws sso login --profile $AWS_PROFILE)" >&2; exit 1; }
+ASG_IDS=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId" --output text | tr '\t' '\n' | grep . | sort || true)
+ECS_IDS=$(aws ecs list-container-instances --cluster "$CLUSTER" --query containerInstanceArns --output text | tr '\t' '\n' | grep . \
+  | xargs -r -n100 aws ecs describe-container-instances --cluster "$CLUSTER" --query 'containerInstances[].ec2InstanceId' --output text --container-instances \
+  | tr '\t' '\n' | grep . | sort || true)
+MISSING=$(comm -23 <(echo "$ASG_IDS") <(echo "$ECS_IDS") | grep . || true)
+[ -z "$MISSING" ] || { echo "STOP: ASG hosts not registered in $CLUSTER: $(echo $MISSING)" >&2; exit 1; }
+T0=$(date +%s)
+
+log()  { printf '%s  %s\n' "$(date -u +%T)" "$*"; }
+die()  { log "STOP: $*"; exit 1; }
+ask()  { [ $yes -eq 1 ] && return 0; read -r -p "$1 [y/N] " r; [[ $r == y* ]] || die "aborted by user"; }
+asg()  { aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names $ASG --query "AutoScalingGroups[0].$1" --output text; }
+svc_table() {
+  aws ecs list-services --cluster $CLUSTER --query serviceArns --output text | tr '\t' '\n' | xargs -n10 \
+    aws ecs describe-services --cluster $CLUSTER --query 'services[].[serviceName,desiredCount,runningCount,pendingCount]' --output text --services
+}
+ci_of() {  # container-instance ARN for an EC2 instance id
+  aws ecs list-container-instances --cluster $CLUSTER --filter "ec2InstanceId == $1" --query 'containerInstanceArns[0]' --output text
+}
+
+# ---- starting state ----------------------------------------------------------
+LT=$(asg LaunchTemplate.LaunchTemplateId)
+LATEST=$(aws ec2 describe-launch-templates --launch-template-ids $LT --query 'LaunchTemplates[0].LatestVersionNumber' --output text)
+MIN=$(asg MinSize); MAX=$(asg MaxSize); DES=$(asg DesiredCapacity)
+mapfile -t OLD < <(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names $ASG \
+  --query "AutoScalingGroups[0].Instances[?LaunchTemplate.Version!='$LATEST' && LifecycleState=='InService'].InstanceId" --output text | tr '\t' '\n' | grep . || true)
+mapfile -t NEWNOW < <(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names $ASG \
+  --query "AutoScalingGroups[0].Instances[?LaunchTemplate.Version=='$LATEST'].InstanceId" --output text | tr '\t' '\n' | grep . || true)
+
+REGION_NOW=$AWS_REGION
+ACCOUNT_ALIAS=$(aws iam list-account-aliases --query 'AccountAliases[0]' --output text 2>/dev/null || true)
+[ "$ACCOUNT_ALIAS" = None ] && ACCOUNT_ALIAS=""
+CALLER=$(aws sts get-caller-identity --query Arn --output text | sed 's#.*assumed-role/##')
+SVC=$(svc_table | sort)
+
+# Target: as many new hosts as there are old ones (at least the original desired).
+FINAL=$(( DES - ${#NEWNOW[@]} )); [ $FINAL -ge ${#OLD[@]} ] || FINAL=${#OLD[@]}
+SURGE=$(( ${#OLD[@]} + FINAL ))
+ORIG_MAX=${final_max:-$MAX}; [ $ORIG_MAX -ge $FINAL ] || ORIG_MAX=$FINAL
+
+line() { printf '%s\n' "------------------------------------------------------------------------------"; }
+kv()   { printf '  %-24s %s\n' "$1:" "$2"; }
+echo; line; printf '  roll-ecs-hosts  %s\n' "$([ $apply -eq 1 ] && echo 'APPLY (will change hosts)' || echo 'DRY RUN (no changes)')"; line
+kv "Environment"         "$ENV"
+kv "AWS Profile"         "$AWS_PROFILE"
+kv "AWS Account ID"      "$GOT${ACCOUNT_ALIAS:+ ($ACCOUNT_ALIAS)}   [expected $WANT: OK]"
+kv "Signed in as"        "$CALLER"
+kv "Region"              "$REGION_NOW"
+kv "ECS Cluster Name"    "$CLUSTER   [ACTIVE]"
+kv "Auto Scaling Group"  "$ASG"
+kv "ASG min/max/desired" "$MIN / $MAX / $DES"
+kv "Launch Template"     "$LT   (latest v$LATEST)"
+echo
+echo "  Cluster Instances ($(echo "$ASG_IDS" | grep -c .), all registered in $CLUSTER):"
+printf '    %-21s %-5s %-11s %-11s %-6s %s\n' "INSTANCE ID" "LT" "TYPE" "AZ" "TASKS" "STATUS"
+ASGV=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names $ASG \
+  --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].[InstanceId,LaunchTemplate.Version,InstanceType,AvailabilityZone]" --output text)
+while read -r id ver typ az; do
+  [ -n "$id" ] || continue
+  tasks=$(aws ecs describe-container-instances --cluster $CLUSTER --container-instances "$(ci_of $id)" \
+    --query 'containerInstances[0].runningTasksCount' --output text 2>/dev/null || echo "?")
+  [ "$ver" = "$LATEST" ] && st="new (v$LATEST)" || st="OLD -> replace"
+  printf '    %-21s v%-4s %-11s %-11s %-6s %s\n' "$id" "$ver" "$typ" "$az" "$tasks" "$st"
+done <<< "$ASGV"
+echo
+echo "  Running Services ($(echo "$SVC" | grep -c .)):"
+printf '    %-30s %-8s %-8s %-8s %s\n' "SERVICE" "DESIRED" "RUNNING" "PENDING" ""
+echo "$SVC" | awk '{printf "    %-30s %-8s %-8s %-8s %s\n",$1,$2,$3,$4,($2==$3?"OK":"NOT AT DESIRED")}'
+echo
+if [ ${#OLD[@]} -eq 0 ]; then
+  kv "Plan" "nothing to roll: every host is on v$LATEST"; line; exit 0
+fi
+echo "  Plan:"
+echo "    1. raise ASG to max=$SURGE desired=$SURGE (adds $(( SURGE - DES )) new host(s) on v$LATEST)"
+echo "    2. wait until the new hosts are ACTIVE in $CLUSTER"
+echo "    3. drain the ${#OLD[@]} old host(s): ${OLD[*]}"
+echo "    4. terminate them; end at desired=$FINAL max=$ORIG_MAX"
+line; echo
+svc_table | awk '$2!=$3{bad=1} END{exit bad}' || die "a service is not at desired count before starting"
+[ $apply -eq 1 ] || { log "dry run: nothing changed. Re-run with --apply to roll."; exit 0; }
+
+# ---- 1. surge -----------------------------------------------------------------
+ask "[$ENV / account $GOT] Raise $ASG to max=$SURGE desired=$SURGE?"
+aws autoscaling update-auto-scaling-group --auto-scaling-group-name $ASG --max-size $SURGE --desired-capacity $SURGE
+log "waiting for $FINAL new host(s) to be InService in ASG and ACTIVE in ECS (boot takes ~4-6 min)"
+for i in $(seq 1 60); do
+  mapfile -t NEW < <(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names $ASG \
+    --query "AutoScalingGroups[0].Instances[?LaunchTemplate.Version=='$LATEST' && LifecycleState=='InService'].InstanceId" --output text | tr '\t' '\n' | grep . || true)
+  active=0
+  for n in "${NEW[@]}"; do
+    s=$(aws ecs describe-container-instances --cluster $CLUSTER --container-instances "$(ci_of $n)" \
+      --query 'containerInstances[0].[status,agentConnected]' --output text 2>/dev/null || true)
+    [ "$s" = $'ACTIVE\tTrue' ] && active=$((active+1))
+  done
+  log "  new InService=${#NEW[@]} ECS-active=$active / $FINAL"
+  [ $active -ge $FINAL ] && break
+  [ $i -lt 60 ] || die "new hosts not ready after 30 min. Old hosts untouched. Inspect, then: aws autoscaling set-desired-capacity --auto-scaling-group-name $ASG --desired-capacity $DES"
+  sleep 30
+done
+
+# ---- 2. verify every new host -------------------------------------------------
+CHECK='set -e
+l=$(ss -ltn | grep -E ":(4317|4318)\b" || true)
+echo "$l" | grep -q "172.17.0.1:4317" && echo "$l" | grep -q "172.17.0.1:4318" || { echo "FAIL listener: $l"; exit 1; }
+echo "$l" | grep -E "(0\.0\.0\.0|\*|\[::\]):(4317|4318)" && { echo "FAIL listener on all interfaces"; exit 1; }
+systemctl is-active -q amazon-cloudwatch-agent || { echo "FAIL agent not active"; exit 1; }
+v=$(rpm -q --qf "%{VERSION}" amazon-cloudwatch-agent)
+[ "$(printf "%s\n1.300070.0\n" "$v" | sort -V | head -1)" = 1.300070.0 ] || { echo "FAIL agent $v"; exit 1; }
+systemctl show amazon-cloudwatch-agent -p After | grep -q docker.service || { echo "FAIL no After=docker.service"; exit 1; }
+echo "OK agent=$v listeners=172.17.0.1:4317,4318"'
+log "verifying new hosts"
+fail=0
+for n in "${NEW[@]}"; do
+  id=$(aws ssm send-command --instance-ids $n --document-name AWS-RunShellScript \
+    --parameters "$(python3 -c 'import json,sys; print(json.dumps({"commands":[sys.argv[1]]}))' "$CHECK")" \
+    --query Command.CommandId --output text)
+  for j in $(seq 1 20); do
+    st=$(aws ssm get-command-invocation --command-id $id --instance-id $n --query Status --output text 2>/dev/null || echo Pending)
+    case $st in Success|Failed|Cancelled|TimedOut) break ;; esac; sleep 3
+  done
+  out=$(aws ssm get-command-invocation --command-id $id --instance-id $n --query StandardOutputContent --output text)
+  attr=$(aws ecs describe-container-instances --cluster $CLUSTER --container-instances "$(ci_of $n)" \
+    --query 'containerInstances[0].attributes[?name==`type`].value|[0]' --output text)
+  log "  $n: $out  type=$attr"
+  [[ $st == Success && $out == OK* && $attr == $ECS_HOST_ATTRIBUTE_GLOB ]] || fail=1
+done
+[ $fail -eq 0 ] || die "a new host failed its checks. Old hosts untouched. Remove the new hosts (terminate-instance-in-auto-scaling-group --should-decrement-desired-capacity) and see the runbook's Rollback."
+
+# ---- 3. drain all old hosts ---------------------------------------------------
+ask "All new hosts OK. Drain ${#OLD[@]} old host(s) now (${OLD[*]})?"
+OLDCI=(); for o in "${OLD[@]}"; do OLDCI+=("$(ci_of $o)"); done
+aws ecs update-container-instances-state --cluster $CLUSTER --container-instances "${OLDCI[@]}" --status DRAINING >/dev/null
+log "draining; waiting for old hosts to reach 0 tasks and all services running==desired"
+for i in $(seq 1 60); do
+  left=$(aws ecs describe-container-instances --cluster $CLUSTER --container-instances "${OLDCI[@]}" \
+    --query 'sum(containerInstances[].runningTasksCount)' --output text)
+  notready=$(svc_table | awk '$2!=$3 || $4>0' | wc -l)
+  log "  tasks left on old hosts=$left  services not settled=$notready"
+  [ "$left" = 0 ] && [ "$notready" = 0 ] && break
+  [ $i -lt 60 ] || die "drain not finished after 30 min. Nothing terminated. Check PENDING tasks (memory?)."
+  sleep 30
+done
+
+# ---- 4. terminate old hosts and restore sizes ---------------------------------
+ask "Old hosts are empty. Terminate ${#OLD[@]} old host(s)?"
+for o in "${OLD[@]}"; do
+  aws autoscaling terminate-instance-in-auto-scaling-group --instance-id $o --should-decrement-desired-capacity >/dev/null
+  log "  terminating $o"
+done
+aws autoscaling update-auto-scaling-group --auto-scaling-group-name $ASG --max-size $ORIG_MAX
+log "asg min/max/desired = $(asg MinSize)/$(asg MaxSize)/$(asg DesiredCapacity) (expected $MIN/$ORIG_MAX/$FINAL)"
+log "services:"; svc_table | awk '{printf "    %-28s desired=%s running=%s pending=%s\n",$1,$2,$3,$4}'
+log "done in $(( ($(date +%s) - T0) / 60 )) min. Next: terraform plan on the cluster stack must show No changes."

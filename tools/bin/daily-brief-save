@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# daily-brief-save: run daily-brief and keep dated reports (used by the systemd timer daily-brief.timer).
+#   daily-brief-save          # run now, save <BRIEF_REPORT_DIR>/YYYY-MM-DD_HHMM.txt, update latest.txt
+#   daily-brief-save --show   # print the latest report
+#   daily-brief-save --list   # list saved reports
+#   daily-brief-save --help   # this text
+# Report folder and retention come from ~/.config/workbench/config.env
+# (BRIEF_REPORT_DIR, BRIEF_KEEP_DAYS). Read-only towards AWS/git (daily-brief changes nothing).
+# Monday runs cover the weekend (--since 3d), other days --since 24h.
+set -uo pipefail
+SELF=$(readlink -f "$0")
+case "${1:-}" in
+  -h|--help|help) sed -n '2,9p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  ""|--show|--list) ;;
+  *) echo "unknown option '$1' (use --show, --list or --help)" >&2; exit 2 ;;
+esac
+. "$(dirname "$SELF")/_cfg.sh"
+DIR=$(cfg_path "${BRIEF_REPORT_DIR:-~/daily-brief/reports}")
+KEEP=${BRIEF_KEEP_DAYS:-30}
+mkdir -p "$DIR"
+case "${1:-}" in
+  --show) exec cat "$DIR/latest.txt" ;;
+  --list) exec ls -1t "$DIR" ;;
+esac
+since=24h; [ "$(date +%u)" = 1 ] && since=3d          # Monday: cover the weekend
+out="$DIR/$(date +%F_%H%M).txt"
+"$(dirname "$SELF")/daily-brief" --since "$since" > "$out" 2>&1
+rc=$?
+ln -sfn "$out" "$DIR/latest.txt"
+find "$DIR" -name '20*.txt' -type f -mtime +"$KEEP" -delete
+case $rc in 0) s="all clear" ;; 1) s="items to look at" ;; *) s="PROBLEMS found" ;; esac
+command -v notify-send >/dev/null && notify-send "Daily brief: $s" "$out" 2>/dev/null || true
+echo "Daily brief: $s -> $out"
+exit 0
