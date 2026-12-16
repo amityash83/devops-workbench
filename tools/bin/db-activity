@@ -1,0 +1,332 @@
+#!/usr/bin/python3 -I
+"""db-activity: who used our RDS databases, from where, what changed, and what looks unusual. Read-only.
+
+  db-activity <env>                       # all our databases, last 7 days
+  db-activity <env> --since 24h           # window (h/d)
+  db-activity <env> --db example-staging-db  # one instance
+  db-activity <env> --top 25 --json
+
+Sources (all CloudWatch, Logs Insights; nothing is read from the database itself)
+  * Postgres log (pgaudit + errors): per client IP, user and database, per day, how many
+    WRITE / DDL / ROLE statements; schema and permission changes (command, object type and name);
+    failed logins and other FATAL/ERROR lines (message kind only, values masked).
+    pgaudit here logs ddl, role and write; plain reads are not logged, so read-only use shows up only
+    in the network section.
+  * VPC flow logs: TCP connections to the database's network interfaces on 5432, per source and day,
+    accepted and rejected. This catches every client, reads included.
+  * CloudWatch metric DatabaseConnections (max per day).
+
+Flags raised
+  * accepted connections from a source that is not an EC2/ECS host in the VPC and not in DB_ADMIN_CIDRS
+    (config, default 10.0.0.0/22 = WorkSpaces / management VPC)
+  * a user + client pair seen only in the last 24 h; rejected connection attempts on 5432
+  * schema or permission changes (DDL / ROLE); writes by a person (client in DB_ADMIN_CIDRS) in HUMAN_WRITE_ENVS (default preprod prod)
+  * failed logins; FATAL / PANIC lines
+
+Statement text is never fetched: only the parsed fields above. Even so, treat preprod/prod output as
+internal: don't paste it into tickets, chats or AI tools.
+Exit: 0 nothing unusual, 1 no log data in the window, 2 something flagged.
+"""
+import argparse
+import collections
+import datetime as dt
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+from _net import eni_labels, is_private, run_query  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+PARSE = (r'parse @message /UTC:(?<client>[0-9.]+|\[local\])?(?:\(\d+\))?:(?<dbuser>[^@:]*)@(?<db>[^:]*):\[\d+\]:.*?:'
+         r'(?<sev>LOG|FATAL|ERROR|WARNING|PANIC):\s+(?<msg>.*)/ '
+         r'| parse msg /^AUDIT: \w+,\d+,\d+,(?<aclass>\w+),(?<acmd>[^,]*),(?<otype>[^,]*),(?<oname>[^,]*),/')
+
+
+def parse_since(s):
+    m = re.fullmatch(r"(\d+)([hd])", s)
+    if not m:
+        sys.exit("--since: use like 24h, 3d, 7d")
+    return dt.timedelta(hours=int(m[1])) if m[2] == "h" else dt.timedelta(days=int(m[1]))
+
+
+def human(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+
+
+def mask(msg):
+    """Keep the kind of message, drop values: quoted literals, numbers, parenthesised details."""
+    m = re.sub(r"'[^']*'", "'…'", msg)
+    m = re.sub(r"\([^)]*\)", "(…)", m)
+    m = re.sub(r"\b\d+\b", "N", m)
+    return m[:70]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("env")
+    ap.add_argument("--since", default="7d")
+    ap.add_argument("--db", help="DB instance identifier (default: all with NAME_FILTER in the name)")
+    ap.add_argument("--top", type=int, default=15)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    env = cfg.check_env(a.env)
+    tz = cfg.tz
+    end = dt.datetime.now(dt.timezone.utc)
+    start = end - parse_since(a.since)
+    admin_nets = [ipaddress.ip_network(c, strict=False) for c in cfg.get("DB_ADMIN_CIDRS", "10.0.0.0/22").split()]
+    human_env = env in cfg.get("HUMAN_WRITE_ENVS", "preprod prod").split()
+
+    try:
+        s = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region)
+        rds, logs, cw = s.client("rds"), s.client("logs"), s.client("cloudwatch")
+        dbs = [d for p in rds.get_paginator("describe_db_instances").paginate() for d in p["DBInstances"]
+               if (a.db and d["DBInstanceIdentifier"] == a.db) or (not a.db and cfg.name_filter in d["DBInstanceIdentifier"])]
+        labels = eni_labels(s)
+        host_nets = []
+        asg_name = cfg.get("ECS_ASG_PATTERN", "", env=env)
+        if asg_name:
+            g = s.client("autoscaling").describe_auto_scaling_groups(AutoScalingGroupNames=[asg_name])["AutoScalingGroups"]
+            sub_ids = [x for grp in g for x in grp.get("VPCZoneIdentifier", "").split(",") if x]
+            if sub_ids:
+                host_nets = [ipaddress.ip_network(sn["CidrBlock"]) for sn in
+                             s.client("ec2").describe_subnets(SubnetIds=sub_ids)["Subnets"]]
+        flow_groups = [g["logGroupName"] for p in logs.get_paginator("describe_log_groups").paginate(
+            logGroupNamePrefix="/aws/vpc-flow-log/") for g in p["logGroups"]
+            if cfg.name_filter in g["logGroupName"].lower()]
+    except (BotoCoreError, ClientError) as e:
+        msg = str(e)
+        if "Token" in msg or "SSO" in msg or "expired" in msg.lower():
+            msg = f"AWS login expired: aws sso login --profile {cfg.profile(env)}"
+        sys.exit(f"db-activity: {msg}")
+
+    def src_label(ip):
+        if not ip or ip == "[local]":
+            return "local (RDS internal)"
+        if any(ipaddress.ip_address(ip) in n for n in admin_nets):
+            return "admin / WorkSpaces"
+        lab = labels.get(ip)
+        if lab:
+            return lab[:28]
+        if any(ipaddress.ip_address(ip) in n for n in host_nets):
+            return "ECS host subnet (replaced)"
+        return "private, unknown" if is_private(ip) else "PUBLIC"
+
+    def known(ip):
+        lab = src_label(ip)
+        return lab.startswith(("ECS host", "EC2 ", "local")) or lab == "admin / WorkSpaces"
+
+    out, report, worst = [], {"env": env, "since": a.since, "databases": []}, 1
+    P = out.append
+    P(f"{C['b']}db-activity {env}{C['0']}  {start.astimezone(tz):%d %b %H:%M} → {end.astimezone(tz):%d %b %H:%M} {cfg.tzlabel}")
+    if not dbs:
+        P(f"{C['warn']}no RDS instances matched{C['0']}")
+
+    for db in dbs:
+        dbid = db["DBInstanceIdentifier"]
+        group = f"/aws/rds/instance/{dbid}/postgresql"
+        flags, rep = [], {"id": dbid}
+        P("")
+        P(f"{C['b']}{dbid}{C['0']} ({db['Engine']} {db['EngineVersion']}, {db['DBInstanceClass']})")
+        # this instance's own IP (its endpoint resolves to the private address); after a Multi-AZ failover the
+        # old primary's IP is not included. If it does not resolve, fall back to every RDS interface in the account.
+        all_rds = sorted(ip for ip, lab in labels.items() if lab == "RDS database")
+        try:
+            db_ips = sorted({ai[4][0] for ai in socket.getaddrinfo(db["Endpoint"]["Address"], 5432, socket.AF_INET)})
+            if all_rds and not set(db_ips) & set(all_rds):     # public endpoint: flow logs carry the private IP
+                raise OSError("endpoint resolves outside the RDS interfaces")
+        except (OSError, KeyError):
+            db_ips = all_rds
+            if len(all_rds) > 1:
+                P(f"  {C['dim']}endpoint not matched to an interface: network section covers all {len(all_rds)} RDS interfaces "
+                  f"in the account{C['0']}")
+        try:
+            usage = run_query(logs, [group], start, end, PARSE + ' | filter ispresent(aclass) | stats count(*) as n '
+                              'by client, dbuser, db, aclass, datefloor(@timestamp, 1d) as day | limit 10000')
+            changes = run_query(logs, [group], start, end, PARSE + ' | filter aclass in ["DDL", "ROLE"] '
+                                '| sort @timestamp desc | display @timestamp, client, dbuser, db, acmd, otype, oname | limit 60')
+            errors = run_query(logs, [group], start, end, PARSE + ' | filter sev in ["FATAL", "ERROR", "PANIC"] '
+                               '| stats count(*) as n, max(@timestamp) as last by client, dbuser, db, sev, substr(msg, 0, 90) as kind '
+                               '| sort n desc | limit 200')
+        except (BotoCoreError, ClientError, RuntimeError) as e:
+            P(f"  {C['bad']}could not query {group}: {e}{C['0']}")
+            worst = 2
+            continue
+        if len(usage) >= 10000:
+            P(f"  {C['warn']}audit usage query hit its 10000-row limit: counts below are incomplete (use --since){C['0']}")
+        flows = []
+        if flow_groups and db_ips:
+            ips = ", ".join(f'"{i}"' for i in db_ips)
+            try:
+                flows = run_query(logs, flow_groups, start, end,
+                                  f'filter dstPort = 5432 and dstAddr in [{ips}] '
+                                  '| stats count(*) as flows, sum(bytes) as tbytes by srcAddr, action, '
+                                  'datefloor(@timestamp, 1d) as day | limit 5000')
+            except (BotoCoreError, ClientError, RuntimeError) as e:
+                P(f"  {C['warn']}flow log query failed: {e}{C['0']}")
+            if len(flows) >= 5000:
+                P(f"  {C['warn']}flow log query hit its 5000-row limit: network section incomplete (use --since){C['0']}")
+        try:
+            m = cw.get_metric_statistics(Namespace="AWS/RDS", MetricName="DatabaseConnections",
+                                         Dimensions=[{"Name": "DBInstanceIdentifier", "Value": dbid}],
+                                         StartTime=start, EndTime=end, Period=86400, Statistics=["Maximum"])
+            conns = {p["Timestamp"].astimezone(tz).date(): int(p["Maximum"]) for p in m["Datapoints"]}
+        except (BotoCoreError, ClientError):
+            conns = {}
+
+        def day_of(v):
+            return dt.datetime.fromisoformat(v.replace(" ", "T")[:19]).replace(tzinfo=dt.timezone.utc).astimezone(tz).date()
+
+        days = sorted({day_of(r["day"]) for r in usage + flows} | set(conns))
+        if not days and not errors and not changes:
+            P(f"  {C['dim']}no log data in the window{C['0']}")
+            continue
+        if worst == 1:
+            worst = 0
+        last_day = days[-1] if days else None
+
+        if conns:
+            P("  max connections/day: " + "  ".join(f"{d:%d %b} {conns[d]}" for d in sorted(conns)))
+
+        # --- who wrote / changed (pgaudit)
+        per = collections.defaultdict(lambda: {"days": collections.Counter(), "cls": collections.Counter()})
+        for r in usage:
+            k = (r.get("client", ""), r.get("dbuser", ""), r.get("db", ""))
+            n = int(r["n"])
+            per[k]["days"][day_of(r["day"])] += n
+            per[k]["cls"][r.get("aclass", "")] += n
+        # users that the services use (seen from ECS hosts); the same user from a WorkSpace = shared app credentials
+        app_users = {u for (ip, u, _), _v in per.items() if src_label(ip).startswith("ECS host")}
+        shared = collections.Counter()
+        for (ip, u, dbn), v in per.items():
+            if u in app_users and src_label(ip) == "admin / WorkSpaces":
+                shared[(u, dbn, ip)] += sum(v["cls"].values())
+        for (u, dbn, ip), n in shared.items():
+            flags.append(("warn", f"app credentials {u}@{dbn} used from a WorkSpace ({ip}): {n:,} audited statements"))
+        P("")
+        P("  " + "client".ljust(16) + "source".ljust(22) + "user@database".ljust(36)
+          + "".join(f"{d:%d %b}".rjust(8) for d in days) + "  WRITE/DDL/ROLE")
+        for (ip, user, dbn), v in sorted(per.items(), key=lambda x: -sum(x[1]["days"].values()))[:a.top]:
+            lab = src_label(ip)
+            col = C["bad"] if not known(ip) else ""
+            cls = f"{v['cls'].get('WRITE', 0):,}/{v['cls'].get('DDL', 0)}/{v['cls'].get('ROLE', 0)}"
+            P(f"  {col}{(ip or '-').ljust(16)}{lab[:21].ljust(22)}{C['0']}{(user + '@' + dbn)[:35].ljust(36)}"
+              + "".join(f"{v['days'].get(d, 0):>8,}" for d in days) + f"  {cls}")
+            if len(days) > 1 and set(v["days"]) == {last_day}:
+                flags.append(("warn", f"{user}@{dbn} from {ip} ({lab}): seen only on {last_day:%a %d %b} (new?)"))
+            if human_env and lab == "admin / WorkSpaces" and v["cls"].get("WRITE", 0):
+                flags.append(("warn", f"{user}@{dbn}: {v['cls']['WRITE']:,} writes from a WorkSpace ({ip})"))
+        if len(per) > a.top:
+            P(f"  {C['dim']}… {len(per) - a.top} more (--top N){C['0']}")
+        P(f"  {C['dim']}(reads are not audited; see network connections below){C['0']}")
+
+        # --- schema / permission changes
+        if changes:
+            P("")
+            P(f"  {C['b']}Schema and permission changes{C['0']} (latest first, grouped by day, user and client)")
+            grp = collections.OrderedDict()
+            for r in changes:
+                t = dt.datetime.fromisoformat(r["@timestamp"].replace(" ", "T")[:19]).replace(tzinfo=dt.timezone.utc)
+                k = (t.astimezone(tz).date(), r.get("dbuser", ""), r.get("db", ""), r.get("client", "-"))
+                g_ = grp.setdefault(k, {"first": t, "last": t, "cmds": collections.Counter(), "objs": collections.Counter()})
+                g_["first"] = min(g_["first"], t)
+                g_["cmds"][r.get("acmd", "")] += 1
+                if r.get("oname"):
+                    g_["objs"][r["oname"]] += 1
+            for (d, u, dbn, ip), g_ in list(grp.items())[:10]:
+                cmds = ", ".join(f"{c} ×{n}" if n > 1 else c for c, n in g_["cmds"].most_common(6))
+                objs = ", ".join(o for o, _ in g_["objs"].most_common(3))
+                P(f"  {g_['first'].astimezone(tz):%d %b %H:%M}-{g_['last'].astimezone(tz):%H:%M}  {u}@{dbn} from {ip} "
+                  f"({src_label(ip)}): {cmds} {C['dim']}{objs[:50]}{C['0']}")
+            cnt = collections.Counter((r.get("dbuser"), r.get("acmd")) for r in changes)
+            flags.append(("warn", f"schema/permission changes in {len(grp)} batch(es){' (60+ statements)' if len(changes) >= 60 else ''}: "
+                          + ", ".join(f"{u} {c} ×{n}" for (u, c), n in cnt.most_common(3)) + " — expected (deploy/migration)?"))
+
+        # --- failed logins / errors
+        fatal = [r for r in errors if r.get("sev") in ("FATAL", "PANIC")]
+        errs = [r for r in errors if r.get("sev") == "ERROR"]
+        if fatal or errs:
+            P("")
+            P(f"  {C['b']}Failed logins and errors{C['0']}")
+            for r in fatal[:10]:
+                P(f"  {C['bad']}{r['sev']}{C['0']} ×{r['n']}  {r.get('dbuser', '')}@{r.get('db', '')} from {r.get('client', '-')} "
+                  f"({src_label(r.get('client', ''))}): {mask(r.get('kind', ''))}")
+            ek = collections.Counter()
+            for r in errs:
+                ek[(r.get("dbuser", ""), mask(r.get("kind", ""))[:50])] += int(r["n"])
+            for (u, k), n in ek.most_common(6):
+                P(f"  ERROR ×{n}  {u}: {C['dim']}{k}{C['0']}")
+            auth = sum(int(r["n"]) for r in fatal if "authentication failed" in r.get("kind", "")
+                       or "no pg_hba.conf entry" in r.get("kind", ""))
+            if auth:
+                flags.append(("bad" if auth >= 5 else "warn", f"{auth} failed login(s)"))
+            other = sum(int(r["n"]) for r in fatal) - auth
+            if other:
+                flags.append(("warn", f"{other} other FATAL/PANIC line(s)"))
+
+        # --- network: every client, reads included
+        if flows:
+            pf = collections.defaultdict(lambda: {"ACCEPT": collections.Counter(), "REJECT": collections.Counter(), "bytes": 0})
+            for r in flows:
+                v = pf[r["srcAddr"]]
+                v[r["action"]][day_of(r["day"])] += int(r["flows"])
+                v["bytes"] += int(float(r.get("tbytes") or 0))
+            P("")
+            P(f"  {C['b']}Network connections to the database (port 5432, flow records){C['0']}")
+            P("  " + "source".ljust(16) + "what".ljust(29) + "".join(f"{d:%d %b}".rjust(8) for d in days)
+              + "  rejected  traffic")
+            for ip, v in sorted(pf.items(), key=lambda x: -sum(x[1]["ACCEPT"].values()))[:a.top]:
+                lab = src_label(ip)
+                col = C["bad"] if not known(ip) and sum(v["ACCEPT"].values()) else ""
+                rej = sum(v["REJECT"].values())
+                P(f"  {col}{ip.ljust(16)}{lab[:28].ljust(29)}{C['0']}"
+                  + "".join(f"{v['ACCEPT'].get(d, 0):>8,}" for d in days)
+                  + f"{rej:>10,}  {human(v['bytes'])}")
+                if not known(ip) and sum(v["ACCEPT"].values()):
+                    flags.append(("bad", f"{ip} ({lab}) connected to the database and is not a known source"))
+                if rej:
+                    flags.append(("warn", f"{ip} ({lab}): {rej} rejected connection attempt(s) on 5432"))
+            if len(pf) > a.top:
+                P(f"  {C['dim']}… {len(pf) - a.top} more sources{C['0']}")
+        elif not db_ips:
+            P(f"  {C['dim']}database network interfaces not found: network section skipped{C['0']}")
+
+        P("")
+        if flags:
+            worst = 2
+            P(f"  {C['b']}Unusual{C['0']}")
+            for lvl, msg in dict.fromkeys(flags):
+                P(f"  {C[lvl]}{'✗' if lvl == 'bad' else '!'}{C['0']} {msg}")
+        else:
+            P(f"  {C['ok']}✓ nothing unusual{C['0']}")
+        rep.update({"max_connections": {str(k): v for k, v in conns.items()},
+                    "users": [{"client": k[0], "source": src_label(k[0]), "user": k[1], "db": k[2],
+                               "per_day": {str(d): n for d, n in v["days"].items()}, "classes": dict(v["cls"])}
+                              for k, v in per.items()],
+                    "changes": changes, "errors": [{**r, "kind": mask(r.get("kind", ""))} for r in errors],
+                    "flags": [{"level": l, "message": m} for l, m in dict.fromkeys(flags)]})
+        report["databases"].append(rep)
+
+    if a.json:
+        print(json.dumps(report, default=str, indent=2))
+    else:
+        print("\n".join(out))
+    sys.exit(worst)
+
+
+if __name__ == "__main__":
+    main()

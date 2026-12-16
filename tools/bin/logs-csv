@@ -1,0 +1,134 @@
+#!/usr/bin/python3 -I
+"""logs-csv: save every LOGS dashboard panel as a CSV file (one file per panel). Read-only.
+
+  logs-csv <env>                          # last 7 days, all rows of the dashboard
+  logs-csv <env> --since 30d              # window (h/d); log retention limits how far back
+  logs-csv <env> --row LOGINS --row APP   # only some rows (LOGINS APP DATABASE NETWORK SFTP)
+  logs-csv <env> --max-rows 10000         # raise each panel's row limit (Logs Insights max 10000)
+  logs-csv <env> --out ~/Downloads/logs   # folder (default ./logs-<env>-<date>)
+  logs-csv <env> --from-plan plan.json    # before apply: queries from `terraform show -json <plan>`
+
+Queries come from the dashboard's saved queries (Logs Insights > Saved queries, names
+"<dashboard>/<ROW>/<title>"), so the CSVs match the dashboard exactly. Dashboard name:
+LOGS_DASHBOARD_PATTERN in config ({env} filled in).
+Times in the files are UTC (as Logs Insights returns them). Files open in Excel (UTF-8 with BOM).
+
+Each panel is one Logs Insights query; billed by data scanned (about $0.005/GB).
+preprod/prod files may hold IPs, user ids and paths: keep them local, don't paste into tickets,
+chats or AI tools.
+Exit: 0 all saved, 1 nothing to run, 2 some queries failed.
+"""
+import argparse
+import csv
+import datetime as dt
+import json
+import os
+import re
+import sys
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+from _net import run_query  # noqa: E402
+
+LIMIT_RE = re.compile(r"\|\s*limit\s+\d+\s*$", re.I)
+
+
+def parse_since(s):
+    m = re.fullmatch(r"(\d+)([hd])", s)
+    if not m:
+        sys.exit("--since: use like 24h, 7d, 30d")
+    return dt.timedelta(hours=int(m[1])) if m[2] == "h" else dt.timedelta(days=int(m[1]))
+
+
+def slug(s):
+    return re.sub(r"[^A-Za-z0-9]+", "-", s).strip("-").lower()[:70]
+
+
+def from_saved(logs, dash):
+    out = []
+    kw = {"queryDefinitionNamePrefix": dash, "maxResults": 1000}
+    while True:
+        r = logs.describe_query_definitions(**kw)
+        for d in r["queryDefinitions"]:
+            if d["name"].startswith(dash + "/"):
+                out.append((d["name"], d.get("logGroupNames", []), d["queryString"]))
+        if not r.get("nextToken"):
+            return out
+        kw["nextToken"] = r["nextToken"]
+
+
+def from_plan(path, dash):
+    plan = json.load(open(path))
+    out = []
+    for rc in plan.get("resource_changes", []):
+        a = (rc.get("change") or {}).get("after") or {}
+        if rc.get("type") == "aws_cloudwatch_query_definition" and a.get("name", "").startswith(dash + "/"):
+            out.append((a["name"], a.get("log_group_names") or [], a["query_string"]))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("env")
+    ap.add_argument("--since", default="7d")
+    ap.add_argument("--row", action="append", help="row name, repeatable (default: all)")
+    ap.add_argument("--max-rows", type=int, help="override each panel's limit (max 10000)")
+    ap.add_argument("--out")
+    ap.add_argument("--from-plan", metavar="PLAN_JSON")
+    a = ap.parse_args()
+    env = cfg.check_env(a.env)
+    dash = cfg.get("LOGS_DASHBOARD_PATTERN", env=env)
+    end = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    start = end - parse_since(a.since)
+    out_dir = os.path.expanduser(a.out or f"logs-{env}-{end:%Y%m%d-%H%M}")
+
+    try:
+        logs = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region).client("logs")
+        qs = from_plan(a.from_plan, dash) if a.from_plan else from_saved(logs, dash)
+    except (BotoCoreError, ClientError) as e:
+        msg = str(e)
+        if "Token" in msg or "SSO" in msg or "expired" in msg.lower():
+            msg = f"AWS login expired: aws sso login --profile {cfg.profile(env)}"
+        sys.exit(f"logs-csv: {msg}")
+
+    rows_wanted = {r.upper() for r in a.row} if a.row else None
+    qs = [q for q in sorted(qs) if q[0].count("/") >= 2]     # <dashboard>/<ROW>/<title>
+    qs = [q for q in qs if not rows_wanted or q[0].split("/")[1].upper() in rows_wanted]
+    if not qs:
+        where = a.from_plan or f"saved queries '{dash}/…' in {env} (dashboard not applied yet? use --from-plan)"
+        print(f"logs-csv: no queries found in {where}")
+        return 1
+
+    os.makedirs(out_dir, exist_ok=True)
+    print(f"{dash}: {len(qs)} panels, {start:%Y-%m-%d %H:%M} → {end:%Y-%m-%d %H:%M} UTC → {out_dir}/")
+    failed = 0
+    for name, groups, q in qs:
+        _, row, title = name.split("/", 2)
+        if a.max_rows:
+            n = min(a.max_rows, 10000)
+            q = LIMIT_RE.sub(f"| limit {n}", q) if LIMIT_RE.search(q) else f"{q}\n| limit {n}"
+        fn = f"{slug(row)}--{slug(title)}.csv"
+        try:
+            res = run_query(logs, groups, start, end, q)
+        except (BotoCoreError, ClientError, RuntimeError) as e:
+            failed += 1
+            print(f"  ✗ {row}/{title}: {str(e)[:120]}")
+            continue
+        cols = []
+        for r in res:
+            cols += [c for c in r if c not in cols and c != "@ptr"]
+        with open(os.path.join(out_dir, fn), "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=cols or ["no_results"], extrasaction="ignore")
+            w.writeheader()
+            w.writerows(res)
+        print(f"  ✓ {fn:<75} {len(res):>6} rows")
+    print(f"Times are UTC. {'Some panels failed.' if failed else 'Done.'}")
+    return 2 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

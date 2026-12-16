@@ -23,11 +23,20 @@ Every script explains itself: `<script> --help` (cert-import: no arguments, `hel
 | `daily-brief` | Morning facts across all envs: ECS, alarms, certificates, RDS maintenance, ECS host AMI vs newest CIS release, open branches; with a GitHub token also open PRs (checks, review requests) and the drift issue | No |
 | `daily-brief-save [--show\|--list]` | Runs daily-brief and saves dated reports (used by the timer) | Writes reports only |
 | `tf-plan-many [--envs a,b] <stack>...` | Parallel `terraform plan` (`-lock=false`, not saved) for several stacks or the same stack in several envs; one line each: No changes / Plan x/y/z (flags DESTROY/REPLACE) / the error in plain words. `--show` lists changed resources. ECS stacks get the live image tag | No (plan only) |
+| `traffic-report <env> [--since 7d] [--alb public\|private] [--flow]` | Requests per client IP per day from the load balancer access logs (S3), with flags: public load balancer reached outside the edge proxy ranges (`EDGE_RANGES_TFVARS`), new busy IPs (needs 48 h+ of history), day/hour spikes, scanning (4xx, probe paths, tool user agents), 5xx days. Per target service and host name too. `--flow` adds connection attempts rejected by security groups (VPC flow logs), with the resource each was aimed at. Counts only; query strings and IDs removed | No |
+| `db-activity <env> [--since 7d] [--db id]` | Who used each RDS database: per client IP, user and database per day (pgaudit WRITE/DDL/ROLE), schema and permission changes, failed logins and errors (values masked), connections on 5432 from flow logs (reads included), max connections. The network section covers only the instance's own IP (from its endpoint). Flags unknown sources, new user and client pairs, app credentials used from a WorkSpace, DDL/ROLE batches, failed logins. Statement text is never fetched. About 4 Logs Insights queries per run (~2.5 GB scanned in dev) | No |
+| `app-attacks <env> [--since 7d] [--no-alb\|--no-app]` | Application attack signs. From the load balancer logs: SQL injection, XSS, path traversal, command injection, SSRF, Log4Shell/template injection, scanner tools, odd HTTP methods (URL decoded twice), directory busting, ID/folder enumeration, login/MFA POST volume, floods (per IP per minute, site-wide peaks). From the app logs: login audit (failures per IP/user, spraying, failures then success, MFA failures) and attacks that reached a service, with the status it returned. Shows the matched token only, never the query string; user IDs as short hashes. Says so when a Logs Insights row cap is hit | No |
+| `app-attacks <env> --csv FILE [--csv-ips]` | Same checks, plus a shareable CSV: one row per date (UTC) × signal (DDoS, brute force, reconnaissance, SQL injection, XSS, traversal, command injection, SSRF, Log4Shell, protocol abuse, baseline) × activity × service, with event count, unique IPs, source kind, allowed/rejected/5xx, daily peak, rule, status (Detected / Below threshold / None observed / Not checked) and severity. Login checks ignore service-to-service hops inside the VPC. With `--csv-ips`: top 5 source IPs and names per row, plus `<file>-sources.csv` (one row per source IP, 50 per row then a '(N more IPs)' summary; `--sources-max 0` lists all; Source Kind `corporate` for addresses in `~/.config/workbench/known-sources.txt` (VPN, proxy, NAT egress) or reverse DNS ending in CORPORATE_DNS_SUFFIXES. Source Name: AWS resource label, former ECS host, WorkSpace computer name via reverse DNS, edge proxy range + its DNS name, or reverse DNS). Application column = `APP_NAME`. On login rows, "Detected" means at least one IP crossed the threshold that day, while the counts cover all login traffic that day (stated in Notes) | No |
+| `signals-summary <csv>... [--out FILE] [--owner NAME] [--no-names]` | One-sheet review summary from app-attacks CSVs (any environments): Application, Traffic Type, Resource Type, Signal Type, Activity Type, Activity Location, Owner, All Envs, Scope, Activity (per env counts and daily maximum), What has been reviewed, Any High Signal Events. Five requested rows plus suggested ones (flood/spike, spraying/MFA/takeover, traversal, command injection, SSRF, Log4Shell, scanners, protocol abuse). Application comes from the input CSVs, Owner defaults to your login name; files that are not main app-attacks CSVs (e.g. `*-sources.csv`) are skipped | No |
+| `api-endpoints [env...] [--observed 7d] [--out PREFIX]` | API endpoint inventory, public and private, all environments by default. `-routes.csv`: every listener rule (exposure, listener, certificate names, priority, host/path/method conditions, action, target group, ECS service, container port, health check, healthy targets) plus DNS names (Route 53 records + PUBLIC_HOST_<env>); load balancers not starting with `ALB_NAME_PREFIX_PATTERN` are marked. `-observed.csv` (with `--observed`): host + method + path template actually called, per service, with status mix, client IPs, first/last seen | No |
+| `logs-csv <env> [--since 7d] [--row LOGINS] [--max-rows N] [--out DIR] [--from-plan plan.json]` | Saves every LOGS dashboard panel (logins, app requests, database, network, SFTP) as one CSV per panel, using the dashboard's saved queries so the numbers match the dashboard. Before the dashboard is applied, `--from-plan` reads the queries from `terraform show -json <plan>`. Times in UTC; files open in Excel | No |
 | `sftp-activity <env> [--user u] [--since 7d] [--files]` | Who used our SFTP server(s): logins, source IPs, clients, uploads/downloads, deletes/renames, errors, auth failures (Transfer structured logs, Logs Insights). `--files` adds paths | No |
 | `secret-check <env>/<svc>` | Checks a Secrets Manager secret's values without printing them (length and hash only) | No |
 | `cert-import <env> [bundle] [--import]` | Splits a certificate bundle, checks it, and imports it into ACM over the same ARN | **Yes, with `--import`** (asks first) |
 
-Helpers (not run directly): `_cfg.sh` (bash loader) and `_cfg.py` (Python loader).
+Helpers (not run directly): `_cfg.sh` (bash loader), `_cfg.py` (Python loader), `_alblogs.py` (load balancer access logs from S3, edge proxy ranges) and `_net.py` (Logs Insights queries, network interface labels, known sources).
+
+Outside `tools/bin/` (not symlinked, doesn't read the config): `scripts/collect_review_evidence.py --output-dir DIR …` collects read-only evidence for a security review (S3, RDS, ECS, CloudTrail settings via `get-*`/`describe-*` calls; WAF, IdP and CSPM exports given as files) and writes a `summary.md`. `--help` lists the inputs. Changes anything? No (writes only to `--output-dir`).
 
 ## The config file
 
@@ -40,6 +49,13 @@ Helpers (not run directly): `_cfg.sh` (bash loader) and `_cfg.py` (Python loader
 - `ENVS` decides which environment names the scripts accept.
 - `WORKBENCH_CONFIG=/path/other.env <script> …` uses another file, e.g. for a test.
 - `AMI_OWNER` / `AMI_NAME_FILTER` (daily-brief AMI line): copy them from the ECS cluster stack's AMI data source.
+- `DB_ADMIN_CIDRS` (db-activity, app-attacks, optional; default `10.0.0.0/22`): networks people connect to the databases from (WorkSpaces / management VPC), space separated.
+- `HUMAN_WRITE_ENVS` (db-activity, optional; default `preprod prod`): environments where writes by a person are flagged.
+- `APP_LOGIN_PATHS`, `APP_FLOOD_PER_MIN` (300), `APP_DIRBUST_404_PER_10MIN` (30), `APP_ENUM_IDS` (50) (app-attacks, optional): login endpoint regex and thresholds.
+- `APP_NAME` (app-attacks CSV, optional): the Application column.
+- `EDGE_PROXY` (optional): display name of the CDN / WAF in front of the public load balancer. `EDGE_RANGES_TFVARS` (traffic-report, app-attacks, optional): tfvars file under `LIVE_DIR_<env>` whose `ingress_cidr_blocks` are the edge proxy's ranges; unset = bypass check skipped.
+- `ALB_NAME_PREFIX_PATTERN` (api-endpoints, optional): load balancers not starting with it are marked as other naming.
+- `LOGS_DASHBOARD_PATTERN` (logs-csv, required by it): dashboard name; `KNOWN_SOURCES_FILE`, `CORPORATE_DNS_SUFFIXES` (app-attacks `--csv-ips`, optional): how corporate sources are recognised.
 - `GITHUB_TOKEN_FILE` (daily-brief GitHub part): path of the token file, never the token itself.
 
 If the file is missing, every script stops with exit 2 and prints the copy command.
@@ -90,10 +106,35 @@ A fine-grained, read-only personal access token. Only the **path** goes in the c
    ```
 GitHub's org IP allow list also applies to the API: off the allowed network the section shows that error.
 
+## Unusual traffic: Logs Insights queries for the console
+
+`traffic-report` covers this from the terminal. The same checks by hand, in CloudWatch → Logs Insights:
+
+- **Rejected connections from public IPs, per IP and day** (log group `/aws/vpc-flow-log/<env>-vpc`, or whatever yours is called):
+  ```
+  filter action = "REJECT" and not isIpv4InSubnet(srcAddr, "10.0.0.0/8") and not isIpv4InSubnet(srcAddr, "172.16.0.0/12")
+  | stats count(*) as attempts, count_distinct(dstPort) as ports by srcAddr, datefloor(@timestamp, 1d) as day
+  | sort attempts desc | limit 50
+  ```
+  Many ports from one IP is a port scan. It was blocked, so no harm was done.
+- **Accepted traffic from public IPs to anything other than 443 or 80** (should be empty):
+  ```
+  filter action = "ACCEPT" and not isIpv4InSubnet(srcAddr, "10.0.0.0/8") and not isIpv4InSubnet(srcAddr, "172.16.0.0/12")
+    and dstPort not in [443, 80] and dstPort < 32768
+  | stats count(*) by srcAddr, dstAddr, dstPort | sort `count(*)` desc | limit 50
+  ```
+- **Requests per hour for one service** (app log group `/ecs/<cluster>/<svc>`; client IPs here are the load balancer's, so use it for volume, not for who sent the requests):
+  ```
+  filter logger = "uvicorn.access" and message not like /health/
+  | stats count(*) as requests by bin(1h) | sort @timestamp
+  ```
+
+The load balancer access logs (client IP, URL, user agent) are in S3, not CloudWatch, so only `traffic-report` reads them. Behind an edge proxy / WAF, the public load balancer sees the proxy's IPs, not the real users; the real client IPs are in the proxy's own logs.
+
 ## Good to know
 
 - **Git modules over SSH:** `plan-service` and `tf-plan-many` set `GIT_CONFIG_*` env vars for their own run (`GIT_MODULES_OVER_SSH=1`). Child git processes inherit them, so Terraform's module clones use SSH too; no global git setting needed.
-- **Personal data:** `sftp-activity --files` and `svc-logs` in preprod/prod can show customer or personal data. Keep that output in your terminal.
+- **Personal data:** `sftp-activity --files`, `svc-logs`, `traffic-report`, `db-activity`, `app-attacks`, `api-endpoints --observed`, `signals-summary` and `logs-csv` in preprod/prod can show customer or personal data. Keep that output in your terminal.
 - **Edit the scripts in `tools/bin/`.** The links pick up changes at once. Never copy a script back over a link.
 - The Python scripts run with `python3 -I`, so they add their own folder to `sys.path` to find `_cfg.py`.
   They also turn off `__pycache__`, so the folder stays clean.

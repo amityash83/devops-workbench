@@ -1,0 +1,327 @@
+#!/usr/bin/python3 -I
+"""traffic-report: who sent requests to our load balancers, per IP and day, and what looks unusual. Read-only.
+
+  traffic-report <env>                    # public + private load balancers, last 7 days
+  traffic-report <env> --since 3d         # window (h/d)
+  traffic-report <env> --alb public       # public | private | all (default all)
+  traffic-report <env> --top 25           # rows in the per-IP table (default 15)
+  traffic-report <env> --flow             # also: rejected connection attempts from VPC flow logs
+  traffic-report <env> --json
+
+Sources
+  * Load balancer access logs (S3; bucket and prefix read from each load balancer's attributes):
+    time, client IP, URL, status, user agent. Load balancers matched by NAME_FILTER in the name.
+  * --flow: the VPC flow log group (CloudWatch Logs Insights): connections the security groups or
+    NACLs REJECTED, from public IPs, per source IP and day.
+
+Flags raised
+  * public load balancer reached by an IP outside the edge proxy ranges (ingress_cidr_blocks in the
+    tfvars named by EDGE_RANGES_TFVARS) = something bypassing the edge proxy (EDGE_PROXY)
+  * IP first seen in the last 24 h with many requests (only with 48 h+ of history); an IP whose day is far above its usual days
+  * hours far above the normal hourly rate (spikes)
+  * scanning: many 4xx from one IP, probing paths (/.env, .php, /.git, wp-admin …), tool user agents
+  * 5xx and load-balancer errors (460/502/503/504) per day
+
+Output has counts, IPs, user agents and paths with query strings removed and IDs replaced by :id.
+Even so, treat preprod/prod output as internal: don't paste it into tickets, chats or AI tools.
+Exit: 0 nothing unusual, 1 no log data in the window, 2 something flagged.
+"""
+import argparse
+import collections
+import datetime as dt
+import json
+import os
+import re
+import statistics
+import sys
+import time
+
+import boto3
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+from _net import eni_labels, is_private, run_query  # noqa: E402
+from _alblogs import edge_name, edge_ranges, find_albs, in_nets, load_rows, parse_since  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+PROBE_RE = re.compile(r"(\.env|\.git/|\.php|wp-admin|wp-login|xmlrpc|/cgi-bin|/actuator|phpmyadmin|/etc/passwd|"
+                      r"\.\./|/\.aws|/config\.json|/server-status|/vendor/|\.asp|/HNAP1|/boaform|/shell)", re.I)
+TOOL_UA_RE = re.compile(r"(sqlmap|nikto|nmap|masscan|zgrab|nuclei|gobuster|dirbuster|wpscan|httpx|"
+                        r"python-requests|go-http-client|curl/|wget/|libwww|scrapy|censys|shodan)", re.I)
+def analyse(rows, lb_kind, edge, now, tz):
+    days = sorted({r["t"].astimezone(tz).date() for r in rows})
+    per_ip = collections.defaultdict(lambda: {"n": 0, "days": collections.Counter(), "4xx": 0, "5xx": 0,
+                                              "probe": 0, "ua": collections.Counter(), "first": None,
+                                              "tg": collections.Counter()})
+    per_tg = collections.defaultdict(lambda: {"n": 0, "days": collections.Counter(), "4xx": 0, "5xx": 0,
+                                              "hosts": collections.Counter(), "ips": set()})
+    hourly = collections.Counter()
+    per_day = collections.defaultdict(lambda: collections.Counter())
+    probe_paths = collections.Counter()
+    tool_uas = collections.Counter()
+    for r in rows:
+        d = r["t"].astimezone(tz).date()
+        p = per_ip[r["ip"]]
+        p["n"] += 1
+        p["days"][d] += 1
+        p["ua"][r["ua"]] += 1
+        p["tg"][r["tg"]] += 1
+        t_ = per_tg[r["tg"]]
+        t_["n"] += 1
+        t_["days"][d] += 1
+        t_["hosts"][r["host"]] += 1
+        t_["ips"].add(r["ip"])
+        t_["4xx"] += r["elb"].startswith("4")
+        t_["5xx"] += r["elb"].startswith("5")
+        p["first"] = r["t"] if p["first"] is None or r["t"] < p["first"] else p["first"]
+        st = r["elb"]
+        if st.startswith("4"):
+            p["4xx"] += 1
+        if st.startswith("5"):
+            p["5xx"] += 1
+        if PROBE_RE.search(r["path"]):
+            p["probe"] += 1
+            probe_paths[r["path"]] += 1
+        if TOOL_UA_RE.search(r["ua"]):
+            tool_uas[(r["ip"], r["ua"])] += 1
+        hourly[r["t"].astimezone(tz).replace(minute=0, second=0, microsecond=0)] += 1
+        pd = per_day[d]
+        pd["req"] += 1
+        pd["4xx"] += st.startswith("4")
+        pd["5xx"] += st.startswith("5")
+        if st in ("460", "502", "503", "504"):
+            pd[f"elb{st}"] += 1
+
+    flags = []
+    # 1. public load balancer reached from outside the edge ranges (or private IPs, which is fine for health checks)
+    if lb_kind == "public" and edge:
+        bypass = {ip: v["n"] for ip, v in per_ip.items() if not in_nets(ip, edge) and not is_private(ip)}
+        for ip, n in sorted(bypass.items(), key=lambda x: -x[1])[:10]:
+            flags.append(("bad", f"{ip}: {n} requests NOT from the edge proxy ranges (bypassing {edge_name()}?)"))
+    # 2. new IPs in the last 24 h with volume (needs history: with a short window every IP looks new)
+    history = rows and min(r["t"] for r in rows) <= now - dt.timedelta(hours=48)
+    for ip, v in per_ip.items():
+        if history and v["first"] >= now - dt.timedelta(hours=24) and v["n"] >= 200:
+            flags.append(("warn", f"{ip}: new in the last 24 h, {v['n']} requests"))
+    # 3. per-IP day far above its usual days
+    for ip, v in per_ip.items():
+        if len(v["days"]) < 3:
+            continue
+        counts = [v["days"].get(d, 0) for d in days]
+        for d, c in v["days"].items():
+            others = [x for dd, x in zip(days, counts) if dd != d]
+            med = statistics.median(others) if others else 0
+            if c >= 1000 and c > 5 * max(med, 1):
+                flags.append(("warn", f"{ip}: {c} requests on {d:%a %d %b} vs usual ~{med:.0f}/day"))
+    # 4. hourly spikes overall
+    if len(hourly) >= 24:
+        vals = list(hourly.values())
+        mean, sd = statistics.mean(vals), statistics.pstdev(vals)
+        for h, c in sorted(hourly.items()):
+            if sd and c > mean + 4 * sd and c > 5 * mean and c >= 1000:
+                top = collections.Counter(r["ip"] for r in rows
+                                          if r["t"].astimezone(tz).replace(minute=0, second=0, microsecond=0) == h)
+                ip, n = top.most_common(1)[0]
+                flags.append(("warn", f"spike {h:%a %d %b %H}:00: {c} requests (normal ~{mean:.0f}/h); top {ip} ({n})"))
+    # 5. scanning
+    for ip, v in per_ip.items():
+        if v["probe"] >= 5:
+            flags.append(("bad", f"{ip}: {v['probe']} probing requests (.env/.php/.git/wp-… paths)"))
+        elif v["4xx"] >= 50 and v["4xx"] / v["n"] > 0.5:
+            flags.append(("warn", f"{ip}: {v['4xx']} of {v['n']} requests got 4xx (scanning or broken client)"))
+    for (ip, ua), n in tool_uas.most_common(5):
+        if n >= 20:
+            flags.append(("warn", f"{ip}: {n} requests with tool user agent '{ua[:40]}'"))
+    # 6. 5xx / load balancer errors per day
+    for d in days:
+        pd = per_day[d]
+        if pd["5xx"] >= 50 and pd["5xx"] / max(pd["req"], 1) > 0.02:
+            elb = ", ".join(f"{k[3:]}={v}" for k, v in pd.items() if k.startswith("elb") and v)
+            flags.append(("warn", f"{d:%a %d %b}: {pd['5xx']} 5xx of {pd['req']} ({elb or 'from targets'})"))
+
+    return {"days": days, "per_ip": per_ip, "per_tg": per_tg, "per_day": per_day, "probe_paths": probe_paths, "flags": flags}
+
+
+def flow_rejects(s, env, start, end):
+    logs = s.client("logs")
+    groups = [g["logGroupName"] for p in logs.get_paginator("describe_log_groups").paginate(
+        logGroupNamePrefix="/aws/vpc-flow-log/") for g in p["logGroups"] if cfg.name_filter in g["logGroupName"].lower()]
+    if not groups:
+        return None, "no VPC flow log group with NAME_FILTER in its name"
+    q = ('filter action = "REJECT" and not isIpv4InSubnet(srcAddr, "10.0.0.0/8") '
+         'and not isIpv4InSubnet(srcAddr, "172.16.0.0/12") and not isIpv4InSubnet(srcAddr, "192.168.0.0/16") '
+         '| stats count(*) as attempts, count_distinct(dstPort) as ports, count_distinct(dstAddr) as targets '
+         'by srcAddr, datefloor(@timestamp, 1d) as day | sort attempts desc | limit 40')
+    pub = ('filter action = "REJECT" and not isIpv4InSubnet(srcAddr, "10.0.0.0/8") '
+           'and not isIpv4InSubnet(srcAddr, "172.16.0.0/12") and not isIpv4InSubnet(srcAddr, "192.168.0.0/16") ')
+    try:
+        rows = run_query(logs, groups, start, end, q)
+        ports = run_query(logs, groups, start, end, pub + '| stats count(*) as attempts by dstPort '
+                                                          '| sort attempts desc | limit 8')
+        targets = run_query(logs, groups, start, end, pub + '| stats count(*) as attempts, count_distinct(srcAddr) '
+                                                            'as sources by dstAddr, dstPort | sort attempts desc | limit 15')
+    except RuntimeError as e:
+        return None, str(e)
+    labels = eni_labels(s)
+    for t in targets:
+        t["resource"] = labels.get(t.get("dstAddr", ""), "unknown (gone or other VPC)")
+    return {"groups": groups, "rows": rows, "ports": ports, "targets": targets}, None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("env")
+    ap.add_argument("--since", default="7d")
+    ap.add_argument("--alb", choices=["all", "public", "private"], default="all")
+    ap.add_argument("--top", type=int, default=15)
+    ap.add_argument("--flow", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    env = cfg.check_env(a.env)
+    tz = cfg.tz
+    end = dt.datetime.now(dt.timezone.utc)
+    start = end - parse_since(a.since)
+    try:
+        s = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region)
+        account = s.client("sts").get_caller_identity()["Account"]
+        s3 = s.client("s3", config=BotoConfig(max_pool_connections=32, retries={"max_attempts": 5}))
+        albs = find_albs(s, a.alb)
+    except (BotoCoreError, ClientError) as e:
+        msg = str(e)
+        if "Token" in msg or "SSO" in msg or "expired" in msg.lower():
+            msg = f"AWS login expired: aws sso login --profile {cfg.profile(env)}"
+        sys.exit(f"traffic-report: {msg}")
+
+    edge, edge_src = edge_ranges(env)
+    report = {"env": env, "since": a.since, "load_balancers": []}
+    worst = 1
+    out = []
+    P = out.append
+    P(f"{C['b']}traffic-report {env}{C['0']}  {start.astimezone(tz):%d %b %H:%M} → {end.astimezone(tz):%d %b %H:%M} {cfg.tzlabel}")
+
+    for lb in albs:
+        P("")
+        P(f"{C['b']}{lb['name']}{C['0']} ({lb['kind']})")
+        if not lb["enabled"]:
+            P(f"  {C['warn']}access logs are OFF for this load balancer: no request data{C['0']}")
+            continue
+        t0 = time.time()
+        try:
+            rows, nkeys = load_rows(s3, lb, account, start, end)
+        except (BotoCoreError, ClientError) as e:
+            P(f"  {C['bad']}could not read s3://{lb['bucket']}: {e}{C['0']}")
+            worst = 2
+            continue
+        if not rows:
+            P(f"  {C['dim']}no requests logged in the window ({nkeys} log files){C['0']}")
+            report["load_balancers"].append({"name": lb["name"], "kind": lb["kind"], "requests": 0})
+            continue
+        worst = max(worst, 0) if worst != 1 else 0
+        r = analyse(rows, lb["kind"], edge, end, tz)
+        days = r["days"]
+        P(f"  {C['dim']}{len(rows):,} requests, {len(r['per_ip'])} client IPs, {nkeys} log files, "
+          f"{time.time() - t0:.0f}s{C['0']}")
+        if lb["kind"] == "public" and not edge:
+            P(f"  {C['warn']}edge proxy ranges not found in {edge_src}: bypass check skipped{C['0']}")
+
+        # per day totals
+        P("  " + "day".ljust(12) + "requests".rjust(10) + "4xx".rjust(8) + "5xx".rjust(8) + "  IPs")
+        for d in days:
+            pd = r["per_day"][d]
+            ips = sum(1 for v in r["per_ip"].values() if d in v["days"])
+            P(f"  {d:%a %d %b}".ljust(14) + f"{pd['req']:>10,}{pd['4xx']:>8,}{pd['5xx']:>8,}  {ips}")
+
+        # per target (service) x day
+        P("")
+        P("  " + "target (service)".ljust(27) + "".join(f"{d:%d %b}".rjust(8) for d in days) + "total".rjust(9)
+          + "4xx".rjust(7) + "5xx".rjust(6) + "  IPs  host names")
+        for tg, v in sorted(r["per_tg"].items(), key=lambda x: -x[1]["n"]):
+            hosts = ", ".join(h for h, _ in v["hosts"].most_common(2))
+            P(f"  {tg[:26].ljust(27)}" + "".join(f"{v['days'].get(d, 0):>8,}" for d in days)
+              + f"{v['n']:>9,}{v['4xx']:>7,}{v['5xx']:>6,}{len(v['ips']):>5}  {C['dim']}{hosts[:50]}{C['0']}")
+
+        # per IP x day
+        P("")
+        hdr = "  " + "client IP".ljust(17) + "source".ljust(10) + "".join(f"{d:%d %b}".rjust(8) for d in days) \
+            + "total".rjust(9) + "4xx".rjust(7) + "  top target / user agent"
+        P(hdr)
+        for ip, v in sorted(r["per_ip"].items(), key=lambda x: -x[1]["n"])[:a.top]:
+            src = ("internal" if is_private(ip) else "edge" if in_nets(ip, edge) else "OTHER") if lb["kind"] == "public" \
+                else ("internal" if is_private(ip) else "public")
+            col = C["bad"] if src == "OTHER" else ""
+            tgt, tn = v["tg"].most_common(1)[0]
+            more = f" +{len(v['tg']) - 1}" if len(v["tg"]) > 1 else ""
+            ua = f"{tgt[:22]}{more} / " + v["ua"].most_common(1)[0][0][:28]
+            P(f"  {col}{ip.ljust(17)}{src.ljust(10)}{C['0']}" + "".join(f"{v['days'].get(d, 0):>8,}" for d in days)
+              + f"{v['n']:>9,}{v['4xx']:>7,}  {C['dim']}{ua}{C['0']}")
+        if len(r["per_ip"]) > a.top:
+            P(f"  {C['dim']}… {len(r['per_ip']) - a.top} more IPs (--top N){C['0']}")
+        if r["probe_paths"]:
+            P(f"  probing paths: " + ", ".join(f"{p} ({n})" for p, n in r["probe_paths"].most_common(6)))
+
+        P("")
+        if r["flags"]:
+            worst = 2
+            P(f"  {C['b']}Unusual{C['0']}")
+            seen = set()
+            for lvl, msg in r["flags"]:
+                if msg in seen:
+                    continue
+                seen.add(msg)
+                P(f"  {C[lvl]}{'✗' if lvl == 'bad' else '!'}{C['0']} {msg}")
+        else:
+            P(f"  {C['ok']}✓ nothing unusual{C['0']}")
+        report["load_balancers"].append({
+            "name": lb["name"], "kind": lb["kind"], "requests": len(rows), "ips": len(r["per_ip"]),
+            "per_day": {str(d): dict(r["per_day"][d]) for d in days},
+            "targets": {tg: {"total": v["n"], "4xx": v["4xx"], "5xx": v["5xx"], "ips": len(v["ips"]),
+                            "hosts": dict(v["hosts"].most_common(3))} for tg, v in r["per_tg"].items()},
+            "top_ips": [{"ip": ip, "total": v["n"], "4xx": v["4xx"], "5xx": v["5xx"], "targets": dict(v["tg"]),
+                         "per_day": {str(d): c for d, c in v["days"].items()}}
+                        for ip, v in sorted(r["per_ip"].items(), key=lambda x: -x[1]["n"])[:a.top]],
+            "flags": [{"level": l, "message": m} for l, m in r["flags"]]})
+
+    if not albs:
+        P(f"{C['warn']}no application load balancers with '{cfg.name_filter}' in the name{C['0']}")
+
+    if a.flow:
+        P("")
+        P(f"{C['b']}Rejected connection attempts from public IPs (VPC flow logs){C['0']}")
+        try:
+            fr, err = flow_rejects(s, env, start, end)
+        except (BotoCoreError, ClientError) as e:
+            fr, err = None, str(e)
+        if err:
+            P(f"  {C['warn']}{err}{C['0']}")
+        else:
+            report["flow_rejects"] = fr
+            if fr["ports"]:
+                P("  top target ports: " + ", ".join(f"{p.get('dstPort')} ({int(p.get('attempts', 0)):,})"
+                                                     for p in fr["ports"]))
+            P("  " + "aimed at".ljust(42) + "port".rjust(6) + "attempts".rjust(10) + "sources".rjust(9))
+            for t in fr["targets"][:10]:
+                P(f"  {(t['resource'] + ' ' + t.get('dstAddr', ''))[:41].ljust(42)}{t.get('dstPort', ''):>6}"
+                  f"{int(t.get('attempts', 0)):>10,}{t.get('sources', ''):>9}")
+            P("")
+            P("  " + "source IP".ljust(17) + "day".ljust(12) + "attempts".rjust(9) + "ports".rjust(7) + "targets".rjust(9))
+            for row in fr["rows"][:a.top]:
+                day = row.get("day", "")[:10]
+                P(f"  {row.get('srcAddr', '').ljust(17)}{day.ljust(12)}{int(row.get('attempts', 0)):>9,}"
+                  f"{row.get('ports', ''):>7}{row.get('targets', ''):>9}")
+            P(f"  {C['dim']}(blocked by security groups/NACLs = no harm done; many ports from one IP = port scan){C['0']}")
+
+    if a.json:
+        print(json.dumps(report, default=str, indent=2))
+    else:
+        print("\n".join(out))
+    sys.exit(worst)
+
+
+if __name__ == "__main__":
+    main()

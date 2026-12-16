@@ -1,0 +1,874 @@
+#!/usr/bin/python3 -I
+"""app-attacks: application-layer attack signs in our request and app logs. Read-only.
+
+  app-attacks <env>                       # last 7 days, load balancer logs + app logs
+  app-attacks <env> --since 24h           # window (h/d)
+  app-attacks <env> --no-alb | --no-app   # skip one source
+  app-attacks <env> --top 20 --json
+  app-attacks <env> --csv report.csv      # also a shareable CSV: date x signal x activity x service, with counts
+  app-attacks <env> --csv r.csv --csv-ips # ... plus source IPs and names, and r-sources.csv (one row per source IP)
+  app-attacks <env> --csv r.csv --csv-ips --sources-max 0   # list every source IP (no "(N more IPs)" summary)
+
+What it looks for
+  Injection / payloads (load balancer access logs: URL path + query + user agent, URL-decoded twice):
+    SQL injection, cross-site scripting (XSS), path traversal / file inclusion, command injection,
+    SSRF / cloud metadata, Log4Shell / template injection, scanner tools, unusual HTTP methods, oversized URLs
+  Behaviour (load balancer access logs):
+    directory busting (one IP, many different paths answered 404 in 10 minutes),
+    folder / ID enumeration (one IP walking many IDs under the same path, many 401/403/404),
+    login volume (POSTs to login/MFA endpoints per IP per 10 minutes, and failures per hour),
+    floods (requests per IP per minute; whole-site minute peaks far above normal)
+  App logs (CloudWatch, the services' log groups):
+    login audit (services.auth.login_audit): failures per IP and per user, password spraying (one IP,
+    many users), many failures then a success (possible account takeover), MFA failures;
+    injection signatures that reached the app (uvicorn access log), with the status the app returned.
+
+Notes
+  * Public traffic passes the edge proxy / WAF (EDGE_PROXY) first; what shows here got past it, or came in
+    on the private load balancer, which has no WAF. On the public load balancer, client IPs are the edge
+    proxy's, so per-IP limits there are per edge node, not per attacker.
+  * Logs Insights results are capped (login audit 10000 rows, payloads 2000, 50 log groups); the output
+    says so when a cap is hit.
+  * Output shows categories, IPs, services, paths with IDs and query strings removed, and the matched
+    token (e.g. "union select") — never the full query string. User IDs are shown as short hashes.
+    Treat preprod/prod output as internal anyway.
+Exit: 0 nothing found, 1 no data, 2 something flagged.
+"""
+import argparse
+import collections
+import datetime as dt
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import statistics
+import sys
+
+import boto3
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+from _net import corporate_dns, eni_labels, is_private, known_name, known_sources, run_query  # noqa: E402
+from _alblogs import ID_RE, decode, edge_name, edge_ranges, find_albs, in_nets, load_rows, parse_since  # noqa: E402
+
+EDGE = edge_name()                       # display name of the CDN / WAF (EDGE_PROXY)
+APP = cfg.get("APP_NAME", "app")         # "Application" column in the CSVs
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+SIGNATURES = {
+    "SQL injection": r"union(\s|/\*.*?\*/|\+)+(all(\s|\+)+)?select|\bselect\b.{1,80}\bfrom\b|'\s*(or|and)\s*'?\d+'?\s*=\s*'?\d|"
+                     r"\b(or|and)\s+\d+\s*=\s*\d+|sleep\s*\(\s*\d|pg_sleep|benchmark\s*\(|waitfor\s+delay|"
+                     r"information_schema|xp_cmdshell|;\s*(drop|insert|update|delete|truncate)\s|@@version|"
+                     r"extractvalue\s*\(|updatexml\s*\(|'\s*;?\s*--|/\*!\d*",
+    "XSS": r"<\s*script|javascript\s*:|\bon(error|load|mouseover|focus|click|begin|toggle)\s*=|"
+           r"<\s*(svg|img|iframe|body|details|video|audio|object|embed)\b[^>]*\bon\w+\s*=|<\s*iframe|"
+           r"document\.(cookie|domain|location)|alert\s*\(|prompt\s*\(|confirm\s*\(|srcdoc\s*=|expression\s*\(",
+    "path traversal / file inclusion": r"\.\./|\.\.\\|/etc/(passwd|shadow|hosts|group)|c:\\windows|win\.ini|"
+                                       r"/proc/self|boot\.ini|php://|data://|expect://",
+    "command injection": r";\s*(cat|ls|id|whoami|uname|wget|curl|nc|bash|sh|ping|nslookup)\b|\|\s*(sh|bash|nc|id)\b|"
+                         r"\$\([^)]{1,60}\)|`[^`]{1,60}`|&&\s*(id|whoami|uname)\b",
+    "SSRF / metadata": r"169\.254\.169\.254|metadata\.google|fd00:ec2::254|file://|gopher://|dict://|ldap://",
+    "Log4Shell / template injection": r"\$\{jndi:|\$\{\$\{|\$\{env:|\{\{[^}]{0,40}\}\}|<%=|#\{[^}]{0,40}\}",
+}
+SIG_RE = {k: re.compile(v, re.I) for k, v in SIGNATURES.items()}
+TOOL_UA_RE = re.compile(r"(sqlmap|nikto|nmap|masscan|zgrab|nuclei|gobuster|dirbuster|dirb/|ffuf|feroxbuster|wfuzz|"
+                        r"wpscan|acunetix|netsparker|burp|zap/|openvas|nessus|qualys|w3af|arachni|httpx|jaeles)", re.I)
+ODD_METHODS = {"TRACE", "TRACK", "CONNECT", "PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK",
+               "DEBUG", "SEARCH"}
+
+
+def short_hash(v):
+    return hashlib.sha256(v.encode()).hexdigest()[:8] if v else "-"
+
+
+def match_token(text, rx):
+    m = rx.search(text)
+    return re.sub(r"\s+", " ", m.group(0))[:30] if m else ""
+
+
+def bucket(t, minutes):
+    return t.replace(second=0, microsecond=0, minute=t.minute - t.minute % minutes)
+
+
+def analyse_alb(rows, kind, edge, tz, login_re, flood_min, dirbust_n, enum_n, vpc_nets=()):
+    hits = []          # (category, row, token)
+    flags = []
+    for r in rows:
+        text = decode(r["target"])
+        ua = r["ua_full"].lower()
+        for cat, rx in SIG_RE.items():
+            tok = match_token(text, rx) or (match_token(ua, rx) if cat.startswith(("Log4Shell", "SQL", "command")) else "")
+            if tok:
+                hits.append((cat, r, tok))
+        if TOOL_UA_RE.search(ua):
+            hits.append(("scanner tool", r, match_token(ua, TOOL_UA_RE)))
+        if r["method"].upper() in ODD_METHODS:
+            hits.append(("unusual HTTP method", r, r["method"]))
+        if len(r["target"]) > 8000:
+            hits.append(("oversized URL", r, f"{len(r['target'])} chars"))
+
+    # directory busting: one IP, many different 404 paths in 10 minutes
+    nf = collections.defaultdict(set)
+    for r in rows:
+        if r["elb"] == "404" or r["tgt"] == "404":
+            nf[(r["ip"], bucket(r["t"], 10))].add(r["path"])
+    seen = set()
+    for (ip, b), paths in sorted(nf.items(), key=lambda x: -len(x[1])):
+        if len(paths) >= dirbust_n and ip not in seen:
+            seen.add(ip)
+            for r in rows:
+                if r["ip"] == ip and bucket(r["t"], 10) == b and (r["elb"] == "404" or r["tgt"] == "404"):
+                    hits.append(("directory busting", r, f"{len(paths)} paths/10 min"))
+                    break
+            flags.append(("bad", f"{ip}: directory busting — {len(paths)} different paths answered 404 within 10 min "
+                          f"at {b.astimezone(tz):%d %b %H:%M}"))
+
+    # ID / folder enumeration: one IP, many distinct IDs under one path template
+    en = collections.defaultdict(lambda: {"ids": set(), "deny": 0, "n": 0})
+    for r in rows:
+        if ":id" not in r["path"]:
+            continue
+        raw = r["target"].split("?", 1)[0]
+        ids = tuple(m.group(0) for m in ID_RE.finditer(raw))
+        e = en[(r["ip"], r["path"])]
+        e["ids"].add(ids)
+        e["n"] += 1
+        e["deny"] += r["elb"] in ("401", "403", "404") or r["tgt"] in ("401", "403", "404")
+    for (ip, path), e in sorted(en.items(), key=lambda x: -len(x[1]["ids"])):
+        if len(e["ids"]) >= enum_n and e["deny"] / e["n"] >= 0.3:
+            flags.append(("bad", f"{ip}: enumeration of {path} — {len(e['ids'])} different IDs, "
+                          f"{e['deny']} of {e['n']} answered 401/403/404"))
+        elif len(e["ids"]) >= enum_n * 4:
+            flags.append(("warn", f"{ip}: {len(e['ids'])} different IDs under {path} (bulk download / scraping?)"))
+
+    # login volume
+    # service-to-service hops (one service forwarding the login to another) are not separate attempts
+    lg = [r for r in rows if r["method"] == "POST" and login_re.search(r["path"]) and not in_nets(r["ip"], vpc_nets)]
+    per = collections.Counter((r["ip"], bucket(r["t"], 10)) for r in lg)
+    fails_h = collections.Counter(bucket(r["t"], 60) for r in lg if r["elb"] in ("401", "403", "429")
+                                  or r["tgt"] in ("401", "403", "429"))
+    done = set()
+    for (ip, b), n in per.most_common():
+        if n < 20:
+            break
+        if ip in done:
+            continue
+        done.add(ip)
+        flags.append(("bad" if n >= 50 else "warn", f"{ip}: {n} login/MFA POSTs within 10 min at {b.astimezone(tz):%d %b %H:%M}"
+                      + (f" ({EDGE} node: many users behind it)" if kind == "public" and in_nets(ip, edge) else "")))
+    for h, n in fails_h.most_common(3):
+        if n >= 50:
+            flags.append(("bad", f"{n} failed logins (401/403/429) in the hour {h.astimezone(tz):%d %b %H}:00 — "
+                          "brute force / credential stuffing?"))
+
+    # floods
+    # service-to-service calls from inside the VPC are not floods
+    pm = collections.Counter((r["ip"], bucket(r["t"], 1)) for r in rows if not in_nets(r["ip"], vpc_nets))
+    done = set()
+    for (ip, m), n in pm.most_common():
+        if n < flood_min:
+            break
+        if ip in done:
+            continue
+        done.add(ip)
+        flags.append(("bad" if not is_private(ip) else "warn",
+                      f"{ip}{' (internal)' if is_private(ip) else ''}: {n} requests in one minute at {m.astimezone(tz):%d %b %H:%M} (flood?)"
+                      + (f" ({EDGE} node)" if kind == "public" and in_nets(ip, edge) else "")))
+    site = collections.Counter(bucket(r["t"], 1) for r in rows)
+    if len(site) >= 60:
+        med = statistics.median(site.values())
+        m, n = site.most_common(1)[0]
+        if n >= 1000 and n > 10 * max(med, 1):
+            flags.append(("bad", f"site-wide {n} requests in one minute at {m.astimezone(tz):%d %b %H:%M} "
+                          f"(normal ~{med:.0f}/min) — DDoS?"))
+
+    # signatures answered with 2xx are worse than blocked ones
+    by_cat = collections.defaultdict(list)
+    for cat, r, tok in hits:
+        by_cat[cat].append((r, tok))
+    for cat, lst in by_cat.items():
+        if cat in ("directory busting",):
+            continue
+        ok = sum(1 for r, _ in lst if r["elb"].startswith("2"))
+        ips = {r["ip"] for r, _ in lst}
+        lvl = "bad" if cat not in ("unusual HTTP method", "oversized URL") and (ok or len(lst) >= 10) else "warn"
+        flags.append((lvl, f"{cat}: {len(lst)} request(s) from {len(ips)} IP(s)"
+                      + (f", {ok} answered 2xx (check the service!)" if ok else ", none answered 2xx")))
+    return hits, flags, len(lg)
+
+
+def app_logs(s, env, start, end):
+    """Login audit + injection signatures that reached the app, from the services' CloudWatch log groups."""
+    logs = s.client("logs")
+    prefix = f"/ecs/{cfg.cluster(env)}/"
+    groups = [g["logGroupName"] for p in logs.get_paginator("describe_log_groups").paginate(logGroupNamePrefix=prefix)
+              for g in p["logGroups"] if g.get("storedBytes", 0) > 0]
+    if not groups:
+        return None, f"no log groups under {prefix}"
+    notes = []
+    if len(groups) > 50:                       # Logs Insights takes at most 50 log groups per query
+        notes.append(f"{len(groups)} log groups under {prefix}: only the first 50 were queried")
+        groups = groups[:50]
+    audit = run_query(logs, groups, start, end, 'filter logger = "services.auth.login_audit" '
+                      '| sort @timestamp asc | display @timestamp, @log, actor_ip, event, user_id | limit 10000')
+    sig = ("(?i)(union.{0,20}select|select.{1,60}from|'\\s*or\\s*'|sleep\\(|pg_sleep|information_schema|<script|%3cscript|"
+           "javascript:|onerror=|onload=|alert\\(|\\.\\.\\/|%2e%2e|etc\\/passwd|\\$\\{jndi|169\\.254\\.169\\.254|xp_cmdshell)")
+    reached = run_query(logs, groups, start, end, f'filter logger = "uvicorn.access" and message like /{sig}/ '
+                        '| parse message /"(?<m>[A-Z]+) (?<u>\\S+) HTTP[^"]*" (?<st>\\d{3})/ '
+                        '| display @timestamp, @log, m, u, st | limit 2000')
+    if len(audit) >= 10000:
+        notes.append("login audit query hit its 10000-row limit: login counts are incomplete (use a shorter --since)")
+    if len(reached) >= 2000:
+        notes.append("app access log payload query hit its 2000-row limit: counts are incomplete")
+    return {"groups": len(groups), "audit": audit, "reached": reached, "notes": notes}, None
+
+
+def analyse_audit(audit, tz):
+    flags, per_day = [], collections.defaultdict(collections.Counter)
+    ip_fail, user_fail, ip_users = collections.Counter(), collections.Counter(), collections.defaultdict(set)
+    streak, takeovers, mfa = collections.Counter(), [], collections.Counter()
+    for r in audit:
+        ev = r.get("event", "")
+        t = dt.datetime.fromisoformat(r["@timestamp"].replace(" ", "T")[:19]).replace(tzinfo=dt.timezone.utc)
+        d = t.astimezone(tz).date()
+        ip, uid = r.get("actor_ip", "-"), r.get("user_id", "")
+        failed = any(x in ev for x in (".invalid", ".failed", ".locked", ".denied", ".expired"))
+        per_day[d]["attempts"] += 1
+        per_day[d]["failed" if failed else "succeeded"] += 1
+        if "totp" in ev or "mfa" in ev:
+            per_day[d]["mfa_failed" if failed else "mfa_ok"] += 1
+        if failed:
+            ip_fail[ip] += 1
+            if not uid:          # unknown user (e.g. wrong user name): counted per IP only
+                continue
+            user_fail[uid] += 1
+            ip_users[ip].add(uid)
+            streak[uid] += 1
+            if "totp" in ev or "mfa" in ev:
+                mfa[uid] += 1
+        elif uid:
+            if streak[uid] >= 5 and "password.succeeded" in ev:
+                takeovers.append((t, uid, ip, streak[uid]))
+            if "succeeded" in ev:
+                streak[uid] = 0
+    for ip, n in ip_fail.most_common(5):
+        if n >= 10:
+            flags.append(("bad" if n >= 30 else "warn", f"{ip}: {n} failed logins"
+                          + (" (internal)" if is_private(ip) else "")))
+    for ip, users in ip_users.items():
+        if len(users) >= 5:
+            flags.append(("bad", f"{ip}: failed logins for {len(users)} different users — password spraying / stuffing?"))
+    for uid, n in user_fail.most_common(5):
+        if n >= 5:
+            flags.append(("warn", f"user #{short_hash(uid)}: {n} failed logins (account targeted or locked out)"))
+    for uid, n in mfa.most_common(3):
+        if n >= 5:
+            flags.append(("warn", f"user #{short_hash(uid)}: {n} failed MFA codes (password known to someone?)"))
+    for t, uid, ip, n in takeovers:
+        flags.append(("bad", f"user #{short_hash(uid)}: password success from {ip} after {n} failures at "
+                      f"{t.astimezone(tz):%d %b %H:%M} — possible account takeover"))
+    return per_day, flags
+
+
+SIG_NAMES = {   # app-attacks category -> (Signal Type, Activity Type) in the CSV
+    "SQL injection": ("SQL Injection", "Injection payload in request"),
+    "XSS": ("Cross-Site Scripting (XSS)", "Script payload in request"),
+    "path traversal / file inclusion": ("Path Traversal / File Inclusion", "Traversal payload in request"),
+    "command injection": ("Command Injection", "Command payload in request"),
+    "SSRF / metadata": ("SSRF / Cloud Metadata", "Internal URL payload in request"),
+    "Log4Shell / template injection": ("Log4Shell / Template Injection", "Template payload in request"),
+    "scanner tool": ("Reconnaissance", "Scanner tool user agent"),
+    "unusual HTTP method": ("Protocol Abuse", "Unusual HTTP method"),
+    "oversized URL": ("Protocol Abuse", "Oversized URL (> 8000 chars)"),
+}
+SIGNAL_ORDER = ["Baseline", "DDoS", "Brute Force / Credential Stuffing", "Reconnaissance", "SQL Injection",
+                "Cross-Site Scripting (XSS)", "Path Traversal / File Inclusion", "Command Injection",
+                "SSRF / Cloud Metadata", "Log4Shell / Template Injection", "Protocol Abuse"]
+PEAK_UNIT = {
+    "Request flood (one source)": "requests per minute from one IP (max of the day)",
+    "Site-wide traffic spike": "requests per minute, whole load balancer (max of the day)",
+    "Login volume (login/MFA POSTs)": "login POSTs from one IP in 10 min (max of the day)",
+    "Failed logins (401/403/429)": "failed login POSTs in one hour (max of the day)",
+    "Directory busting": "different 404 paths from one IP in 10 min (max of the day)",
+    "Folder / ID enumeration": "different IDs under one path from one IP (max of the day)",
+    "Failed logins (login audit)": "failed logins from one IP (max of the day)",
+    "Password spraying (one IP, many users)": "different users from one IP",
+    "MFA failures": "failed MFA codes for one user (max of the day)",
+    "Possible account takeover": "failures before the success",
+}
+CSV_COLS = ["Date (UTC)", "Environment", "Application", "Service", "Traffic Type", "Resource Type", "Entry Point",
+            "Signal Type", "Activity Type", "Activity Location", "Event Count", "Unique Source IPs", "Source Kind",
+            "Allowed (2xx/3xx)", "Rejected (4xx)", "Server Errors (5xx)", "Peak", "Peak Unit", "Detection Rule", "Status",
+            "Severity", "Source IPs (top 5)", "Source Names", "Notes"]
+
+
+def source_names(ips, labels, admin_nets, edge, host_nets=(), vpc_nets=(), known=()):
+    """IP -> readable name: AWS resource for our VPC, reverse DNS (WorkSpace computer names, internet hosts),
+    edge proxy range for edge IPs. Reverse lookups go to the normal DNS resolver only."""
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+    socket.setdefaulttimeout(2)
+
+    def ptr(ip):
+        try:
+            return socket.gethostbyaddr(ip)[0]
+        except (OSError, UnicodeError):
+            return ""
+    ips = sorted(i for i in ips if i)
+    with ThreadPoolExecutor(32) as ex:
+        dns = dict(zip(ips, ex.map(ptr, ips)))
+    out = {}
+    for ip in ips:
+        d = dns[ip]
+        generic = bool(re.fullmatch(r"ip-[\d-]+\.(ec2|[a-z0-9-]+\.compute)\.internal", d))
+        kn = known_name(ip, known)
+        if ip in labels:
+            out[ip] = labels[ip] + (f" / {d}" if d and not generic else "")
+        elif kn:
+            out[ip] = kn + (f" / {d}" if d else "")
+        elif in_nets(ip, host_nets):
+            out[ip] = "former ECS host (no longer running; hosts are replaced on AMI rolls)" + (f" / {d}" if d else "")
+        elif in_nets(ip, vpc_nets):
+            out[ip] = "in the VPC, no current resource (deleted task, host or load balancer node)" + (f" / {d}" if d else "")
+        elif in_nets(ip, admin_nets):
+            out[ip] = (f"{d} " if d else "") + "(WorkSpaces / admin network)"
+        elif in_nets(ip, edge):
+            a = ipaddress.ip_address(ip)
+            net = next((str(n) for n in edge if a in n), "")
+            out[ip] = f"{EDGE} edge {net}" + (f" / {d}" if d else "")
+        elif is_private(ip):
+            out[ip] = d or "internal (not in this VPC, no DNS name)"
+        else:
+            out[ip] = d or "no reverse DNS"
+    return out
+
+
+SRC_COLS = ["Date (UTC)", "Environment", "Application", "Service", "Entry Point", "Signal Type", "Activity Type",
+            "Status", "Source IP", "Source Kind", "Source Name", "Requests", "Allowed (2xx/3xx)", "Rejected (4xx)",
+            "Server Errors (5xx)"]
+
+
+def signal_csv(env, start, end, alb_parts, app_res, app_err, edge, login_re, th, with_ips, namer=None, src_max=50,
+               known=(), alb_err=None):
+    """Rows for the shareable CSV: one per date x signal x activity x service (+ 'None observed' rows).
+    Returns (rows, source_rows); source_rows only with with_ips."""
+    flood_min, dirbust_n, enum_n = th
+    acc = {}
+    day_peak = collections.defaultdict(int)      # (signal, activity, date) -> peak, also below threshold
+    sev_rank = {"": 0, "Info": 1, "Low": 2, "Medium": 3, "High": 4}
+
+    names = {}
+
+    def kind(ip):
+        if is_private(ip):
+            return "internal"
+        if in_nets(ip, edge):
+            return "edge"
+        if known_name(ip, known) or corporate_dns(names.get(ip, "").split(" / ")[-1]):
+            return "corporate"
+        return "external"
+
+    def add(d, svc, entry, sig, act, loc, rule, r=None, ip=None, status=None, n=1, sev="", peak=0, note=""):
+        k = (d, svc, entry, sig, act, loc)
+        e = acc.setdefault(k, {"n": 0, "ips": collections.Counter(), "a": 0, "r": 0, "x": 0, "peak": 0, "rule": rule,
+                               "status": "", "sev": "", "notes": set(),
+                               "ipst": collections.defaultdict(lambda: {"a": 0, "r": 0, "x": 0})})
+        e["n"] += n
+        ip = ip or (r["ip"] if r else None)
+        if ip:
+            e["ips"][ip] += n
+        if r is not None:
+            code = r["tgt"] if r["tgt"][:1].isdigit() else r["elb"]
+            c = code[:1]
+            if c in ("2", "3", "4", "5"):
+                e["a" if c in "23" else "r" if c == "4" else "x"] += n
+                if ip:
+                    e["ipst"][ip]["a" if c in "23" else "r" if c == "4" else "x"] += n
+        if status == "Detected" or not e["status"]:
+            e["status"] = status or e["status"]
+        if sev_rank[sev] > sev_rank[e["sev"]]:
+            e["sev"] = sev
+        e["peak"] = max(e["peak"], peak)
+        if note:
+            e["notes"].add(note)
+        return e
+
+    checked = set()
+    for lb, rows, hits, vpc_nets in alb_parts:
+        checked.add("alb")
+        pub = lb["kind"] == "public"
+        entry = f"{lb['name']} ({f'public, behind {EDGE}' if pub else 'private, no WAF'})"
+        loc = f"Load balancer access logs (S3 {lb['bucket']}{'/' + lb['prefix'] if lb['prefix'] else ''})"
+        D = lambda r: r["t"].date()  # noqa: E731
+        for r in rows:
+            add(D(r), r["tg"], entry, "Baseline", "Total requests", loc, "all requests", r=r, status="Info", sev="Info")
+        for cat, r, tok in hits:
+            if cat == "directory busting":
+                continue
+            sig, act = SIG_NAMES[cat]
+            ok = (r["tgt"] if r["tgt"][:1].isdigit() else r["elb"])[:1] in "23"
+            low = sig in ("Reconnaissance", "Protocol Abuse")
+            add(D(r), r["tg"], entry, sig, act, loc, "signature match on URL (decoded twice) / user agent", r=r,
+                status="Detected", sev=("High" if ok and not low else "Low" if low else "Medium"),
+                note="some answered 2xx: check how the service handled it" if ok and not low else "")
+        # directory busting
+        nf = collections.defaultdict(list)
+        for r in rows:
+            if r["elb"] == "404" or r["tgt"] == "404":
+                nf[(r["ip"], bucket(r["t"], 10))].append(r)
+        rule = f">= {dirbust_n} different paths answered 404 from one IP in 10 min"
+        for (ip, b), lst in nf.items():
+            npaths = len({r["path"] for r in lst})
+            k = ("Reconnaissance", "Directory busting", b.date())
+            day_peak[k] = max(day_peak[k], npaths)
+            if npaths >= dirbust_n:
+                for r in lst:
+                    add(D(r), r["tg"], entry, *k[:2], loc, rule, r=r, status="Detected", sev="Medium", peak=npaths)
+        # folder / ID enumeration
+        en = collections.defaultdict(list)
+        for r in rows:
+            if ":id" in r["path"]:
+                en[(r["ip"], r["path"], r["t"].date())].append(r)
+        rule = f">= {enum_n} different IDs under one path from one IP in a day, >= 30% answered 401/403/404"
+        for (ip, path, d), lst in en.items():
+            ids = {tuple(m.group(0) for m in ID_RE.finditer(r["target"].split("?", 1)[0])) for r in lst}
+            deny = sum(1 for r in lst if r["elb"] in ("401", "403", "404") or r["tgt"] in ("401", "403", "404"))
+            k = ("Reconnaissance", "Folder / ID enumeration", d)
+            day_peak[k] = max(day_peak[k], len(ids))
+            if len(ids) >= enum_n and deny / len(lst) >= 0.3:
+                for r in lst:
+                    add(d, r["tg"], entry, *k[:2], loc, rule, r=r, status="Detected", sev="Medium", peak=len(ids))
+        # login volume and failed logins seen at the load balancer
+        lg = [r for r in rows if r["method"] == "POST" and login_re.search(r["path"]) and not in_nets(r["ip"], vpc_nets)]
+        per10 = collections.Counter((r["ip"], bucket(r["t"], 10)) for r in lg)
+        failh = collections.Counter(bucket(r["t"], 60) for r in lg
+                                    if r["elb"] in ("401", "403", "429") or r["tgt"] in ("401", "403", "429"))
+        p10 = collections.defaultdict(int)
+        for (ip, b), n in per10.items():
+            p10[b.date()] = max(p10[b.date()], n)
+        pfh = collections.defaultdict(int)
+        for b, n in failh.items():
+            pfh[b.date()] = max(pfh[b.date()], n)
+        for r in lg:
+            p = p10[D(r)]
+            add(D(r), r["tg"], entry, "Brute Force / Credential Stuffing", "Login volume (login/MFA POSTs)", loc,
+                ">= 20 login/MFA POSTs from one IP in 10 min (service-to-service hops inside the VPC excluded)", r=r,
+                status="Detected" if p >= 20 else "Below threshold", sev="High" if p >= 50 else "Medium" if p >= 20 else "",
+                peak=p, note=(f"{EDGE} node: many users share this IP" if pub and in_nets(r["ip"], edge) and p >= 20 else
+                              "Detected = at least one IP over the threshold that day; counts include all login POSTs"
+                              if p >= 20 else ""))
+            if r["elb"] in ("401", "403", "429") or r["tgt"] in ("401", "403", "429"):
+                ph = pfh[D(r)]
+                add(D(r), r["tg"], entry, "Brute Force / Credential Stuffing", "Failed logins (401/403/429)", loc,
+                    ">= 50 failed login/MFA POSTs in one hour (hops inside the VPC excluded)", r=r,
+                    status="Detected" if ph >= 50 else "Below threshold", sev="High" if ph >= 50 else "", peak=ph,
+                    note="Detected = one hour over the threshold that day; counts cover the whole day" if ph >= 50 else "")
+        # floods (one source) and site-wide spikes
+        pm = collections.defaultdict(list)
+        for r in rows:
+            if not in_nets(r["ip"], vpc_nets):
+                pm[(r["ip"], bucket(r["t"], 1))].append(r)
+        rule = f">= {flood_min} requests from one source IP in one minute (callers inside the VPC excluded)"
+        for (ip, m), lst in pm.items():
+            k = ("DDoS", "Request flood (one source)", m.date())
+            day_peak[k] = max(day_peak[k], len(lst))
+            if len(lst) >= flood_min:
+                for r in lst:
+                    add(D(r), r["tg"], entry, *k[:2], loc, rule, r=r, status="Detected",
+                        sev="Medium" if is_private(ip) else "High", peak=len(lst),
+                        note=f"{EDGE} node: many users share this IP" if pub and in_nets(ip, edge) else "")
+        site = collections.defaultdict(list)
+        for r in rows:
+            site[bucket(r["t"], 1)].append(r)
+        med = statistics.median(len(v) for v in site.values()) if len(site) >= 60 else None
+        for m, lst in site.items():
+            k = ("DDoS", "Site-wide traffic spike", m.date())
+            day_peak[k] = max(day_peak[k], len(lst))
+            if med is not None and len(lst) >= 1000 and len(lst) > 10 * max(med, 1):
+                for r in lst:
+                    add(D(r), "all services", entry, *k[:2], loc,
+                        f">= 1000 requests in one minute and > 10x the normal minute (~{med:.0f})", r=r,
+                        status="Detected", sev="High", peak=len(lst))
+
+    if app_res:
+        checked.add("app")
+        prefix = f"/ecs/{cfg.cluster(env)}/"
+        streak = collections.Counter()
+        fails_ip_day = collections.Counter()
+        users_ip_day = collections.defaultdict(set)
+        mfa_user_day = collections.Counter()
+        ev_rows = []
+        for r in app_res["audit"]:
+            t = dt.datetime.fromisoformat(r["@timestamp"].replace(" ", "T")[:19]).replace(tzinfo=dt.timezone.utc)
+            ev = r.get("event", "")
+            failed = any(x in ev for x in (".invalid", ".failed", ".locked", ".denied", ".expired"))
+            ip, uid = r.get("actor_ip", ""), r.get("user_id", "")
+            svc = r.get("@log", "").rsplit("/", 1)[-1] or "unknown service"
+            ev_rows.append((t, ev, failed, ip, uid, svc))
+            if failed:
+                fails_ip_day[(ip, t.date())] += 1
+                if uid:
+                    users_ip_day[(ip, t.date())].add(uid)
+                    if "totp" in ev or "mfa" in ev:
+                        mfa_user_day[(uid, t.date())] += 1
+        pf, pm_ = collections.defaultdict(int), collections.defaultdict(int)
+        for (i, dd), n in fails_ip_day.items():
+            pf[dd] = max(pf[dd], n)
+        for (u, dd), n in mfa_user_day.items():
+            pm_[dd] = max(pm_[dd], n)
+        for t, ev, failed, ip, uid, svc in ev_rows:
+            d = t.date()
+            loc = f"Login API audit log (CloudWatch Logs {prefix}{svc}, logger services.auth.login_audit)"
+            entry = f"{svc} login API"
+            fake = {"tgt": "401" if failed else "200", "elb": "-", "ip": ip}
+            add(d, svc, entry, "Baseline", "Login attempts (all outcomes)", loc, "all login audit events", r=fake,
+                status="Info", sev="Info")
+            if failed:
+                p = pf[d]
+                add(d, svc, entry, "Brute Force / Credential Stuffing", "Failed logins (login audit)", loc,
+                    ">= 10 failed logins from one IP in a day", r=fake, status="Detected" if p >= 10 else "Below threshold",
+                    sev="High" if p >= 30 else "Medium" if p >= 10 else "", peak=p,
+                    note=f"actor_ip of public users is a {EDGE} IP (app does not trust its forwarded header)" if in_nets(ip, edge)
+                    else "Detected = at least one IP over the threshold that day; counts include all failures" if p >= 10 else "")
+                if len(users_ip_day.get((ip, d), ())) >= 5:
+                    add(d, svc, entry, "Brute Force / Credential Stuffing", "Password spraying (one IP, many users)", loc,
+                        ">= 5 different users with failed logins from one IP in a day", r=fake, status="Detected",
+                        sev="High", peak=len(users_ip_day[(ip, d)]))
+                if "totp" in ev or "mfa" in ev:
+                    p = pm_[d]
+                    add(d, svc, entry, "Brute Force / Credential Stuffing", "MFA failures", loc,
+                        ">= 5 failed MFA codes for one user in a day", r=fake,
+                        status="Detected" if p >= 5 else "Below threshold", sev="Medium" if p >= 5 else "", peak=p)
+                if uid:
+                    streak[uid] += 1
+            elif uid:
+                if streak[uid] >= 5 and "password.succeeded" in ev:
+                    add(d, svc, entry, "Brute Force / Credential Stuffing", "Possible account takeover", loc,
+                        "password success after >= 5 failures for the same user", r=fake, status="Detected",
+                        sev="High", peak=streak[uid])
+                if "succeeded" in ev:
+                    streak[uid] = 0
+        for r in app_res["reached"]:
+            text = decode(r.get("u", ""))
+            cat = next((c for c, rx in SIG_RE.items() if rx.search(text)), None)
+            if not cat:
+                continue
+            t = dt.datetime.fromisoformat(r["@timestamp"].replace(" ", "T")[:19]).replace(tzinfo=dt.timezone.utc)
+            svc = r.get("@log", "").rsplit("/", 1)[-1]
+            sig, _ = SIG_NAMES[cat]
+            ok = r.get("st", "")[:1] in "23"
+            add(t.date(), svc, f"{svc} (behind the load balancer)", sig, "Payload reached the service",
+                f"App access log (CloudWatch Logs {prefix}{svc}, logger uvicorn.access)",
+                "signature match on the request line the service logged",
+                r={"tgt": r.get("st", "-"), "elb": "-", "ip": ""}, status="Detected", sev="High" if ok else "Medium",
+                note="answered 2xx: check how the service handled it" if ok else "")
+
+    # one row per day for every signal/activity checked, so "nothing seen" is explicit
+    catalog = []
+    src = "alb" if "alb" in checked else None
+    for sig, act in [("DDoS", "Request flood (one source)"), ("DDoS", "Site-wide traffic spike"),
+                     ("Brute Force / Credential Stuffing", "Login volume (login/MFA POSTs)"),
+                     ("Brute Force / Credential Stuffing", "Failed logins (401/403/429)"),
+                     ("Reconnaissance", "Directory busting"), ("Reconnaissance", "Folder / ID enumeration")] + \
+            list(SIG_NAMES.values()):
+        catalog.append((sig, act, "Load balancer access logs (S3)", src))
+    for sig, act in [("Brute Force / Credential Stuffing", "Failed logins (login audit)"),
+                     ("Brute Force / Credential Stuffing", "Password spraying (one IP, many users)"),
+                     ("Brute Force / Credential Stuffing", "MFA failures"),
+                     ("Brute Force / Credential Stuffing", "Possible account takeover")]:
+        catalog.append((sig, act, "Login API audit log (CloudWatch Logs)", "app" if "app" in checked else None))
+    for sig in ("SQL Injection", "Cross-Site Scripting (XSS)", "Path Traversal / File Inclusion", "Command Injection",
+                "SSRF / Cloud Metadata", "Log4Shell / Template Injection"):
+        catalog.append((sig, "Payload reached the service", "App access log (CloudWatch Logs)",
+                        "app" if "app" in checked else None))
+    days = [(start + dt.timedelta(days=i)).date() for i in range((end.date() - start.date()).days + 1)]
+    present = {(k[0], k[3], k[4]) for k in acc}
+    for d in days:
+        for sig, act, loc, src in catalog:
+            if (d, sig, act) in present:
+                continue
+            pk = day_peak.get((sig, act, d), 0)
+            status = ("Not checked: " + ((alb_err or "access logs off or unreadable") if loc.startswith("Load") else
+                                         (app_err or "app logs unavailable"))) if not src else \
+                ("Below threshold" if pk else "None observed")
+            e = add(d, "-", "-", sig, act, loc, "", status=status, n=0, peak=pk,
+                    note="no events over the threshold; Peak = highest value seen that day" if pk else "")
+            e["n"] = 0
+
+    names.update(namer({i for e in acc.values() for i in e["ips"] if i}) if with_ips and namer else {})
+    out, src = [], []
+    for (d, svc, entry, sig, act, loc), e in acc.items():
+        kinds = collections.Counter()
+        for ip, n in e["ips"].items():
+            if ip:
+                kinds[kind(ip)] += n
+        top5 = [i for i, _ in e["ips"].most_common(5) if i] if with_ips else []
+        if with_ips and e["n"]:
+            ranked = [(i, n) for i, n in e["ips"].most_common() if i]
+            cap = src_max if src_max > 0 else len(ranked)
+            for i, n in ranked[:cap]:
+                st = e["ipst"][i]
+                src.append({"Date (UTC)": d.isoformat(), "Environment": env, "Application": APP, "Service": svc,
+                            "Entry Point": entry, "Signal Type": sig, "Activity Type": act,
+                            "Status": e["status"] or "Info", "Source IP": i, "Source Kind": kind(i),
+                            "Source Name": names.get(i, ""), "Requests": n, "Allowed (2xx/3xx)": st["a"],
+                            "Rejected (4xx)": st["r"], "Server Errors (5xx)": st["x"]})
+            if len(ranked) > cap:
+                rest = ranked[cap:]
+                rest_kinds = collections.Counter(kind(i) for i, _ in rest)
+                src.append({"Date (UTC)": d.isoformat(), "Environment": env, "Application": APP, "Service": svc,
+                            "Entry Point": entry, "Signal Type": sig, "Activity Type": act,
+                            "Status": e["status"] or "Info", "Source IP": f"({len(rest)} more IPs)",
+                            "Source Kind": ", ".join(f"{k} {n}" for k, n in rest_kinds.most_common()),
+                            "Source Name": f"summary of {len(rest)} smaller sources, not listed one by one "
+                                           "(run with --sources-max 0 to list all)",
+                            "Requests": sum(n for _, n in rest),
+                            "Allowed (2xx/3xx)": sum(e["ipst"][i]["a"] for i, _ in rest),
+                            "Rejected (4xx)": sum(e["ipst"][i]["r"] for i, _ in rest),
+                            "Server Errors (5xx)": sum(e["ipst"][i]["x"] for i, _ in rest)})
+        out.append({
+            "Date (UTC)": d.isoformat(), "Environment": env, "Application": APP, "Service": svc,
+            "Traffic Type": "Ingress", "Resource Type": "App", "Entry Point": entry, "Signal Type": sig,
+            "Activity Type": act, "Activity Location": loc, "Event Count": e["n"],
+            "Unique Source IPs": len([i for i in e["ips"] if i]) if e["n"] else 0,
+            "Source Kind": ", ".join(k for k, _ in kinds.most_common()),
+            "Allowed (2xx/3xx)": e.get("a", 0), "Rejected (4xx)": e.get("r", 0), "Server Errors (5xx)": e.get("x", 0),
+            "Peak": e["peak"] or "", "Peak Unit": PEAK_UNIT.get(act, "") if e["peak"] else "", "Detection Rule": e["rule"], "Status": e["status"] or "Info",
+            "Severity": e["sev"] if e["status"] == "Detected" else ("Info" if e["sev"] == "Info" else ""),
+            "Source IPs (top 5)": "; ".join(f"{i} ({kind(i)}) x{e['ips'][i]}" for i in top5),
+            "Source Names": "; ".join(f"{i} = {names.get(i, '')}" for i in top5), "Notes": "; ".join(sorted(e["notes"]))})
+    so = {s: i for i, s in enumerate(SIGNAL_ORDER)}
+    key = lambda x: (x["Date (UTC)"], so.get(x["Signal Type"], 99), x["Activity Type"], x["Service"])  # noqa: E731
+    out.sort(key=key)
+    src.sort(key=lambda x: key(x) + (-x["Requests"],))
+    return out, src
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("env")
+    ap.add_argument("--since", default="7d")
+    ap.add_argument("--top", type=int, default=12)
+    ap.add_argument("--no-alb", action="store_true")
+    ap.add_argument("--no-app", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--csv", metavar="FILE", help="also write the shareable per-day CSV (one row per date, signal, "
+                    "activity and service)")
+    ap.add_argument("--csv-ips", action="store_true", help="add source IPs and names (AWS resource, reverse DNS, "
+                    "edge proxy range) to the CSV, plus a <file>-sources.csv with every source per row")
+    ap.add_argument("--sources-max", type=int, default=50, help="source IPs listed one by one per row in the "
+                    "sources file (default 50, the rest summed; 0 = all)")
+    a = ap.parse_args()
+    env = cfg.check_env(a.env)
+    tz = cfg.tz
+    end = dt.datetime.now(dt.timezone.utc)
+    start = end - parse_since(a.since)
+    login_re = re.compile(cfg.get("APP_LOGIN_PATHS", r"/auth/v\d+/(login|totp|mfa|password)|/login$|/signin$|/oauth/token$"), re.I)
+    flood_min = int(cfg.get("APP_FLOOD_PER_MIN", "300"))
+    dirbust_n = int(cfg.get("APP_DIRBUST_404_PER_10MIN", "30"))
+    enum_n = int(cfg.get("APP_ENUM_IDS", "50"))
+    try:
+        s = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region)
+        account = s.client("sts").get_caller_identity()["Account"]
+        s3 = s.client("s3", config=BotoConfig(max_pool_connections=32, retries={"max_attempts": 5}))
+    except (BotoCoreError, ClientError) as e:
+        msg = str(e)
+        if "Token" in msg or "SSO" in msg or "expired" in msg.lower():
+            msg = f"AWS login expired: aws sso login --profile {cfg.profile(env)}"
+        sys.exit(f"app-attacks: {msg}")
+    edge, _ = edge_ranges(env)
+    out, report, worst = [], {"env": env, "since": a.since}, 1
+    P = out.append
+    P(f"{C['b']}app-attacks {env}{C['0']}  {start.astimezone(tz):%d %b %H:%M} → {end.astimezone(tz):%d %b %H:%M} {cfg.tzlabel}")
+    all_flags = []
+    alb_parts, app_res, app_err = [], None, None
+
+    if not a.no_alb:
+        try:
+            albs = find_albs(s, "all")
+        except (BotoCoreError, ClientError) as e:
+            albs = []
+            P(f"{C['bad']}load balancers: {e}{C['0']}")
+        report["load_balancers"] = []
+        for lb in albs:
+            P("")
+            P(f"{C['b']}{lb['name']}{C['0']} ({lb['kind']}{', behind ' + EDGE if lb['kind'] == 'public' else ', no WAF'})")
+            if not lb["enabled"]:
+                P(f"  {C['warn']}access logs are OFF: nothing to check{C['0']}")
+                continue
+            try:
+                rows, nkeys = load_rows(s3, lb, account, start, end, raw=True)
+            except (BotoCoreError, ClientError) as e:
+                P(f"  {C['bad']}could not read the access logs: {e}{C['0']}")
+                worst = 2
+                continue
+            if not rows:
+                P(f"  {C['dim']}no requests in the window{C['0']}")
+                continue
+            worst = 0 if worst == 1 else worst
+            vpc_nets = []
+            if lb.get("vpc"):
+                try:
+                    v = s.client("ec2").describe_vpcs(VpcIds=[lb["vpc"]])["Vpcs"][0]
+                    vpc_nets = [ipaddress.ip_network(c["CidrBlock"]) for c in v.get("CidrBlockAssociationSet", [])]
+                except (BotoCoreError, ClientError):
+                    pass
+            hits, flags, nlogin = analyse_alb(rows, lb["kind"], edge, tz, login_re, flood_min, dirbust_n, enum_n, vpc_nets)
+            alb_parts.append((lb, rows, hits, vpc_nets))
+            P(f"  {C['dim']}{len(rows):,} requests, {len({r['ip'] for r in rows})} IPs, {nlogin} login/MFA POSTs{C['0']}")
+            by_cat = collections.defaultdict(list)
+            for cat, r, tok in hits:
+                by_cat[cat].append((r, tok))
+            if by_cat:
+                P("  " + "category".ljust(32) + "requests".rjust(9) + "IPs".rjust(5) + "  2xx  4xx  5xx  services")
+                for cat, lst in sorted(by_cat.items(), key=lambda x: -len(x[1])):
+                    st = collections.Counter(r["elb"][:1] for r, _ in lst)
+                    svcs = ", ".join(t for t, _ in collections.Counter(r["tg"] for r, _ in lst).most_common(2))
+                    col = C["bad"] if st.get("2") else ""
+                    P(f"  {col}{cat[:31].ljust(32)}{C['0']}{len(lst):>9,}{len({r['ip'] for r, _ in lst}):>5}"
+                      f"{st.get('2', 0):>5}{st.get('4', 0):>5}{st.get('5', 0):>5}  {C['dim']}{svcs[:40]}{C['0']}")
+                P("")
+                P(f"  {C['b']}Examples{C['0']} (matched token only; query strings not shown)")
+                for cat, lst in sorted(by_cat.items(), key=lambda x: -len(x[1])):
+                    for r, tok in lst[:2]:
+                        P(f"  {r['t'].astimezone(tz):%d %b %H:%M}  {cat[:22].ljust(23)} {r['ip'].ljust(15)} {r['method']:<6} "
+                          f"{r['tg'][:18]:<19}{r['path'][:40]:<41}{C['warn']}{tok}{C['0']} → {r['elb']}")
+                offenders = collections.defaultdict(lambda: {"n": 0, "cats": collections.Counter(), "tg": set()})
+                for cat, r, _ in hits:
+                    o = offenders[r["ip"]]
+                    o["n"] += 1
+                    o["cats"][cat] += 1
+                    o["tg"].add(r["tg"])
+                P("")
+                P("  " + "top source IPs".ljust(17) + "source".ljust(10) + "hits".rjust(6) + "  categories / services")
+                for ip, o in sorted(offenders.items(), key=lambda x: -x[1]["n"])[:a.top]:
+                    src = "internal" if is_private(ip) else ("edge" if in_nets(ip, edge) else "OTHER")
+                    cats = ", ".join(f"{c} {n}" for c, n in o["cats"].most_common(3))
+                    P(f"  {ip.ljust(17)}{src.ljust(10)}{o['n']:>6}  {cats[:60]} {C['dim']}[{', '.join(sorted(o['tg']))[:30]}]{C['0']}")
+            else:
+                P(f"  {C['ok']}no injection signatures, scanners or odd methods{C['0']}")
+            all_flags += [(l, f"[{lb['kind']} LB] {m}") for l, m in flags]
+            report["load_balancers"].append({
+                "name": lb["name"], "kind": lb["kind"], "requests": len(rows),
+                "categories": {c: {"requests": len(v), "ips": len({r["ip"] for r, _ in v}),
+                                   "answered_2xx": sum(1 for r, _ in v if r["elb"].startswith("2"))}
+                               for c, v in by_cat.items()},
+                "flags": [{"level": l, "message": m} for l, m in flags]})
+
+    if not a.no_app:
+        P("")
+        P(f"{C['b']}App logs{C['0']} (login audit + attacks that reached the services)")
+        try:
+            res, err = app_logs(s, env, start, end)
+        except (BotoCoreError, ClientError, RuntimeError) as e:
+            res, err = None, str(e)
+        app_res, app_err = res, err
+        if err:
+            P(f"  {C['warn']}{err}{C['0']}")
+        else:
+            worst = 0 if worst == 1 else worst
+            for n in res["notes"]:
+                P(f"  {C['warn']}{n}{C['0']}")
+            per_day, aflags = analyse_audit(res["audit"], tz)
+            if per_day:
+                P("  " + "day".ljust(12) + "logins".rjust(8) + "ok".rjust(6) + "failed".rjust(8) + "MFA ok".rjust(8)
+                  + "MFA fail".rjust(9))
+                for d in sorted(per_day):
+                    c = per_day[d]
+                    P(f"  {d:%a %d %b}".ljust(14) + f"{c['attempts']:>8}{c['succeeded']:>6}{c['failed']:>8}"
+                      f"{c['mfa_ok']:>8}{c['mfa_failed']:>9}")
+                pub = [r for r in res["audit"] if not is_private(r.get("actor_ip", "")) and in_nets(r.get("actor_ip", ""), edge)]
+                if pub:
+                    P(f"  {C['dim']}{len(pub)} attempt(s) logged with a {EDGE} IP as actor_ip: the app does not trust "
+                      f"the edge proxy's forwarded header, so real user IPs are lost{C['0']}")
+            else:
+                P(f"  {C['dim']}no login audit events{C['0']}")
+            reached = collections.defaultdict(lambda: collections.Counter())
+            for r in res["reached"]:
+                text = decode(r.get("u", ""))
+                cat = next((c for c, rx in SIG_RE.items() if rx.search(text)), None)
+                if cat:
+                    svc = r.get("@log", "").rsplit("/", 1)[-1]
+                    reached[(cat, svc)][r.get("st", "?")[:1] + "xx"] += 1
+            if reached:
+                P("")
+                P("  attacks that reached a service (app access log):")
+                for (cat, svc), st in sorted(reached.items(), key=lambda x: -sum(x[1].values())):
+                    P(f"  {cat[:31].ljust(32)}{svc[:24].ljust(25)}" + "  ".join(f"{k} {v}" for k, v in sorted(st.items())))
+                    if st.get("2xx"):
+                        aflags.append(("bad", f"{cat}: {st['2xx']} request(s) answered 2xx by {svc} — check how the service "
+                                       "handled the input"))
+                    else:
+                        aflags.append(("warn", f"{cat}: {sum(st.values())} request(s) reached {svc} (rejected)"))
+            all_flags += [(l, f"[app] {m}") for l, m in aflags]
+            report["app"] = {"login_per_day": {str(d): dict(c) for d, c in per_day.items()},
+                             "reached": {f"{c}|{s_}": dict(v) for (c, s_), v in reached.items()},
+                             "flags": [{"level": l, "message": m} for l, m in aflags]}
+
+    P("")
+    if all_flags:
+        worst = 2
+        P(f"{C['b']}Unusual{C['0']}")
+        for lvl, msg in sorted(dict.fromkeys(all_flags), key=lambda x: x[0] != "bad"):
+            P(f"  {C[lvl]}{'✗' if lvl == 'bad' else '!'}{C['0']} {msg}")
+    elif worst != 1:
+        P(f"{C['ok']}✓ nothing unusual{C['0']}")
+    if a.csv:
+        import csv
+        namer = None
+        known = known_sources()
+        if a.csv_ips:
+            labels = eni_labels(s)
+            admin = [ipaddress.ip_network(c, strict=False) for c in cfg.get("DB_ADMIN_CIDRS", "10.0.0.0/22").split()]
+            host_nets = []
+            try:
+                asg = cfg.get("ECS_ASG_PATTERN", "", env=env)
+                if asg:
+                    g = s.client("autoscaling").describe_auto_scaling_groups(AutoScalingGroupNames=[asg])["AutoScalingGroups"]
+                    sub = [x for grp in g for x in grp.get("VPCZoneIdentifier", "").split(",") if x]
+                    if sub:
+                        host_nets = [ipaddress.ip_network(n["CidrBlock"]) for n in
+                                     s.client("ec2").describe_subnets(SubnetIds=sub)["Subnets"]]
+            except (BotoCoreError, ClientError):
+                pass
+            vpcs = list({n for _, _, _, v in alb_parts for n in v})
+            namer = lambda ips: source_names(ips, labels, admin, edge, host_nets, vpcs, known)  # noqa: E731
+        rows_csv, src_csv = signal_csv(env, start, end, alb_parts, None if a.no_app else app_res,
+                                       "skipped (--no-app)" if a.no_app else app_err, edge, login_re,
+                                       (flood_min, dirbust_n, enum_n), a.csv_ips, namer, a.sources_max, known,
+                                       "skipped (--no-alb)" if a.no_alb else None)
+        ip_cols = ("Source IPs (top 5)", "Source Names")
+        if not a.csv_ips:
+            for r in rows_csv:
+                for c in ip_cols:
+                    r.pop(c)
+        path = os.path.expanduser(a.csv)
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=[c for c in CSV_COLS if a.csv_ips or c not in ip_cols])
+            w.writeheader()
+            w.writerows(rows_csv)
+        det = sum(1 for r in rows_csv if r["Status"] == "Detected" and r["Signal Type"] != "Baseline")
+        P(f"CSV: {path} ({len(rows_csv)} rows, {det} with status Detected; dates in UTC)")
+        if a.csv_ips:
+            spath = re.sub(r"(\.csv)?$", "-sources.csv", path, count=1)
+            with open(spath, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.DictWriter(f, fieldnames=SRC_COLS)
+                w.writeheader()
+                w.writerows(src_csv)
+            P(f"CSV: {spath} ({len(src_csv)} rows: every source IP per row, with its name)")
+    if a.json:
+        print(json.dumps(report, default=str, indent=2))
+    else:
+        print("\n".join(out))
+    sys.exit(worst)
+
+
+if __name__ == "__main__":
+    main()

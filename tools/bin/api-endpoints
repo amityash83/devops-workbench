@@ -1,0 +1,256 @@
+#!/usr/bin/python3 -I
+"""api-endpoints: inventory of the API endpoints on our public and private load balancers, per environment. Read-only.
+
+  api-endpoints                              # all environments: routes from the load balancer config + DNS names
+  api-endpoints dev staging                  # some environments
+  api-endpoints --observed 7d                # also the endpoints actually called (method + path) from access logs
+  api-endpoints --out ~/reports/endpoints    # CSV prefix (default ./api-endpoints-<date>): -routes.csv, -observed.csv
+
+Routes (from AWS configuration, no traffic data):
+  each listener rule of each load balancer with NAME_FILTER in the name: exposure (public = internet-facing, behind
+  the edge proxy (EDGE_PROXY); private = internal), listener port/protocol, certificate names, rule priority, host / path / method /
+  header conditions, action, target group, ECS service and container port, health check path; plus the DNS names
+  (Route 53 records in the account) pointing at the load balancer.
+Observed (--observed, from the load balancer access logs in S3):
+  host, method and path template (IDs -> :id, coordinates -> :data, query strings dropped), service, requests,
+  2xx/3xx/4xx/5xx, first and last seen, distinct client IPs. Use it to find endpoints in use, never-used routes,
+  and calls that hit no route (load balancer 404s).
+Access-log paths in preprod/prod can carry customer data even after templating: keep that file internal.
+Exit: 0 ok, 2 some environment could not be read.
+"""
+import argparse
+import collections
+import csv
+import datetime as dt
+import os
+import sys
+
+import boto3
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+from _alblogs import edge_name, find_albs, load_rows, parse_since  # noqa: E402
+
+ROUTE_COLS = ["Environment", "Exposure", "Load Balancer", "Load Balancer DNS", "DNS Names", "Listener",
+              "Certificate Names", "Rule Priority", "Host Condition", "Path Condition", "Method Condition",
+              "Other Conditions", "Action", "Target Group", "Service", "Container Port", "Health Check",
+              "Registered Targets (healthy/total)", "Note"]
+OBS_COLS = ["Environment", "Exposure", "Load Balancer", "Host", "Method", "Endpoint Path", "Service", "Requests",
+            "2xx", "3xx", "4xx", "5xx", "Client IPs", "First Seen (UTC)", "Last Seen (UTC)"]
+
+
+def dns_names(s, lb_dns):
+    """Route 53 records in this account (public and private zones) that point at each load balancer DNS name."""
+    r53 = s.client("route53")
+    want = {d.lower().rstrip("."): d for d in lb_dns}
+    out = collections.defaultdict(set)
+    try:
+        for zp in r53.get_paginator("list_hosted_zones").paginate():
+            for z in zp["HostedZones"]:
+                private = z.get("Config", {}).get("PrivateZone")
+                for rp in r53.get_paginator("list_resource_record_sets").paginate(HostedZoneId=z["Id"]):
+                    for rr in rp["ResourceRecordSets"]:
+                        targets = []
+                        if rr.get("AliasTarget"):
+                            targets.append(rr["AliasTarget"]["DNSName"])
+                        if rr["Type"] == "CNAME":
+                            targets += [v["Value"] for v in rr.get("ResourceRecords", [])]
+                        for t in targets:
+                            t = t.lower().rstrip(".")
+                            t = t[len("dualstack."):] if t.startswith("dualstack.") else t
+                            if t in want:
+                                out[want[t]].add(rr["Name"].rstrip(".") + (" (private zone)" if private else ""))
+    except (BotoCoreError, ClientError):
+        pass
+    return out
+
+
+def cond_text(conds):
+    host, path, meth, other = [], [], [], []
+    for c in conds:
+        f = c["Field"]
+        if f == "host-header":
+            host += c.get("HostHeaderConfig", {}).get("Values", c.get("Values", []))
+        elif f == "path-pattern":
+            path += c.get("PathPatternConfig", {}).get("Values", c.get("Values", []))
+        elif f == "http-request-method":
+            meth += c.get("HttpRequestMethodConfig", {}).get("Values", [])
+        elif f == "http-header":
+            h = c.get("HttpHeaderConfig", {})
+            other.append(f"header {h.get('HttpHeaderName')}={'|'.join(h.get('Values', []))}")
+        elif f == "query-string":
+            other.append("query " + "|".join(f"{v.get('Key', '')}={v.get('Value', '')}"
+                                             for v in c.get("QueryStringConfig", {}).get("Values", [])))
+        elif f == "source-ip":
+            other.append("source-ip " + "|".join(c.get("SourceIpConfig", {}).get("Values", [])))
+        else:
+            other.append(f)
+    return ", ".join(host), ", ".join(path), ", ".join(meth), "; ".join(other)
+
+
+def action_text(actions):
+    parts, tgs = [], []
+    for a in sorted(actions, key=lambda x: x.get("Order", 0)):
+        t = a["Type"]
+        if t == "forward":
+            arns = [g["TargetGroupArn"] for g in a.get("ForwardConfig", {}).get("TargetGroups", [])] or \
+                   ([a["TargetGroupArn"]] if a.get("TargetGroupArn") else [])
+            tgs += arns
+            parts.append("forward")
+        elif t == "redirect":
+            r = a["RedirectConfig"]
+            parts.append(f"redirect {r.get('StatusCode', '')} to {r.get('Protocol', '#{protocol}')}://"
+                         f"{r.get('Host', '#{host}')}:{r.get('Port', '#{port}')}{r.get('Path', '/#{path}')}")
+        elif t == "fixed-response":
+            r = a["FixedResponseConfig"]
+            parts.append(f"fixed response {r.get('StatusCode')}")
+        else:
+            parts.append(t)
+    return "; ".join(parts), tgs
+
+
+def routes(s, env, albs):
+    elb = s.client("elbv2")
+    ecs = s.client("ecs")
+    tg_service = {}
+    try:
+        cluster = cfg.cluster(env)
+        arns = [a for p in ecs.get_paginator("list_services").paginate(cluster=cluster) for a in p["serviceArns"]]
+        for i in range(0, len(arns), 10):
+            for sv in ecs.describe_services(cluster=cluster, services=arns[i:i + 10])["services"]:
+                for lbc in sv.get("loadBalancers", []):
+                    if lbc.get("targetGroupArn"):
+                        tg_service[lbc["targetGroupArn"]] = (sv["serviceName"], str(lbc.get("containerPort", "")))
+    except (BotoCoreError, ClientError):
+        pass
+    lbs = {lb["arn"]: lb for lb in albs}
+    desc = {d["LoadBalancerArn"]: d for d in elb.describe_load_balancers(LoadBalancerArns=list(lbs))["LoadBalancers"]} \
+        if lbs else {}
+    names = dns_names(s, [d["DNSName"] for d in desc.values()])
+    out = []
+    pub_host = cfg.get(f"PUBLIC_HOST_{env}", "")
+    for arn, lb in lbs.items():
+        d = desc[arn]
+        managed = lb["name"].startswith(cfg.get("ALB_NAME_PREFIX_PATTERN", "", env=env))   # unset = all managed
+        for li in elb.describe_listeners(LoadBalancerArn=arn)["Listeners"]:
+            certs = []
+            try:
+                acm = s.client("acm")
+                for c in elb.describe_listener_certificates(ListenerArn=li["ListenerArn"]).get("Certificates", []):
+                    cd = acm.describe_certificate(CertificateArn=c["CertificateArn"])["Certificate"]
+                    certs += [cd["DomainName"]] + [x for x in cd.get("SubjectAlternativeNames", []) if x != cd["DomainName"]]
+            except (BotoCoreError, ClientError):
+                pass
+            rules = [r for p in elb.get_paginator("describe_rules").paginate(ListenerArn=li["ListenerArn"])
+                     for r in p["Rules"]]
+            for r in sorted(rules, key=lambda x: (x["Priority"] == "default", int(x["Priority"]) if x["Priority"].isdigit() else 0)):
+                host, path, meth, other = cond_text(r.get("Conditions", []))
+                act, tgs = action_text(r["Actions"])
+                for tga in tgs or [None]:
+                    tgn, hc, health, svc, port = "", "", "", "", ""
+                    if tga:
+                        g = elb.describe_target_groups(TargetGroupArns=[tga])["TargetGroups"][0]
+                        tgn = g["TargetGroupName"]
+                        hc = f"{g.get('HealthCheckProtocol', '')} {g.get('HealthCheckPath', '')}".strip()
+                        th = elb.describe_target_health(TargetGroupArn=tga)["TargetHealthDescriptions"]
+                        health = f"{sum(1 for t in th if t['TargetHealth']['State'] == 'healthy')}/{len(th)}"
+                        svc, port = tg_service.get(tga, ("", str(g.get("Port", ""))))
+                    out.append({
+                        "Environment": env,
+                        "Exposure": f"public (internet-facing, behind {edge_name()})" if lb["kind"] == "public" else "private (internal)",
+                        "Load Balancer": lb["name"], "Load Balancer DNS": d["DNSName"],
+                        "DNS Names": ", ".join(sorted(names.get(d["DNSName"], [])) + (
+                            [f"{pub_host} (public DNS outside AWS, via {edge_name()})"] if lb["kind"] == "public" and pub_host
+                            and managed else [])),
+                        "Listener": f"{li['Protocol']}:{li['Port']}", "Certificate Names": ", ".join(dict.fromkeys(certs)),
+                        "Rule Priority": r["Priority"], "Host Condition": host or ("(any)" if r["Priority"] != "default" else ""),
+                        "Path Condition": path or ("(any)" if r["Priority"] != "default" else "(everything not matched above)"),
+                        "Method Condition": meth, "Other Conditions": other, "Action": act, "Target Group": tgn,
+                        "Service": svc, "Container Port": port, "Health Check": hc,
+                        "Registered Targets (healthy/total)": health,
+                        "Note": "" if managed else "not named with ALB_NAME_PREFIX_PATTERN (legacy / other stack): "
+                                                   "check before relying on it"})
+    return out
+
+
+def observed(s, env, albs, start, end):
+    account = s.client("sts").get_caller_identity()["Account"]
+    s3 = s.client("s3", config=BotoConfig(max_pool_connections=32, retries={"max_attempts": 5}))
+    out, notes = [], []
+    for lb in albs:
+        if not lb["enabled"]:
+            notes.append(f"{lb['name']}: access logs off")
+            continue
+        rows, _ = load_rows(s3, lb, account, start, end, raw=True)
+        agg = {}
+        for r in rows:
+            k = (r["host"], r["method"], r["path"], r["tg"])
+            a = agg.setdefault(k, {"n": 0, "st": collections.Counter(), "ips": set(), "first": r["t"], "last": r["t"]})
+            a["n"] += 1
+            code = r["tgt"] if r["tgt"][:1].isdigit() else r["elb"]
+            a["st"][code[:1]] += 1
+            a["ips"].add(r["ip"])
+            a["first"], a["last"] = min(a["first"], r["t"]), max(a["last"], r["t"])
+        for (host, meth, path, tg), a in agg.items():
+            out.append({"Environment": env,
+                        "Exposure": f"public (behind {edge_name()})" if lb["kind"] == "public" else "private",
+                        "Load Balancer": lb["name"], "Host": host, "Method": meth, "Endpoint Path": path,
+                        "Service": tg, "Requests": a["n"], "2xx": a["st"]["2"], "3xx": a["st"]["3"],
+                        "4xx": a["st"]["4"], "5xx": a["st"]["5"], "Client IPs": len(a["ips"]),
+                        "First Seen (UTC)": a["first"].strftime("%Y-%m-%d %H:%M"),
+                        "Last Seen (UTC)": a["last"].strftime("%Y-%m-%d %H:%M")})
+    return out, notes
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("envs", nargs="*", help="environments (default: all in config)")
+    ap.add_argument("--observed", metavar="SINCE", help="also endpoints called in this window, e.g. 7d (access logs)")
+    ap.add_argument("--out", help="CSV path prefix (default ./api-endpoints-<date>)")
+    a = ap.parse_args()
+    envs = [cfg.check_env(e) for e in a.envs] or list(cfg.envs)
+    now = dt.datetime.now(dt.timezone.utc)
+    prefix = os.path.expanduser(a.out or f"api-endpoints-{now:%Y%m%d}")
+    all_routes, all_obs, worst = [], [], 0
+    for env in envs:
+        try:
+            s = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region)
+            albs = find_albs(s, "all")
+            rt = routes(s, env, albs)
+            all_routes += rt
+            pub = [r for r in rt if r["Exposure"].startswith("public")]
+            print(f"{env}: {len(albs)} load balancers, {len(rt)} routes ({len(pub)} public, {len(rt) - len(pub)} private)")
+            for lb in sorted({(r["Load Balancer"], r["DNS Names"]) for r in rt}):
+                print(f"  {lb[0]}  DNS: {lb[1] or '-'}")
+            if a.observed:
+                start = now - parse_since(a.observed)
+                ob, notes = observed(s, env, albs, start, now)
+                all_obs += ob
+                print(f"  observed {a.observed}: {len(ob)} endpoint(s) (host + method + path)"
+                      + (f"; {'; '.join(notes)}" if notes else ""))
+        except (BotoCoreError, ClientError) as e:
+            msg = str(e)
+            if "Token" in msg or "SSO" in msg or "expired" in msg.lower():
+                msg = f"AWS login expired: aws sso login --profile {cfg.profile(env)}"
+            print(f"{env}: {msg}")
+            worst = 2
+    with open(prefix + "-routes.csv", "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=ROUTE_COLS)
+        w.writeheader()
+        w.writerows(all_routes)
+    print(f"CSV: {prefix}-routes.csv ({len(all_routes)} rows)")
+    if a.observed:
+        all_obs.sort(key=lambda r: (r["Environment"], r["Load Balancer"], r["Service"], r["Endpoint Path"], r["Method"]))
+        with open(prefix + "-observed.csv", "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=OBS_COLS)
+            w.writeheader()
+            w.writerows(all_obs)
+        print(f"CSV: {prefix}-observed.csv ({len(all_obs)} rows; times UTC)")
+    return worst
+
+
+if __name__ == "__main__":
+    sys.exit(main())

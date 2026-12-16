@@ -1,0 +1,175 @@
+#!/usr/bin/python3 -I
+"""signals-summary: one-sheet summary of app-attacks CSVs in the review format (one row per signal/activity).
+
+  signals-summary ~/reports/app-signals-{dev,staging,preprod,prod}.csv --out ~/reports/app-signals-summary.csv
+  signals-summary <csv> ... --owner "Name" --no-names     # --no-names: no IPs / host names in "Any High Signal Events"
+
+Input: the main CSVs written by `app-attacks <env> --csv FILE [--csv-ips]` (any number, any environments;
+a combined file with several environments works too; other files, e.g. *-sources.csv, are skipped). Output columns:
+  Application, Traffic Type, Resource Type, Signal Type, Activity Type, Activity Location, Owner, All Envs,
+  Scope (Last 1 week), Activity, What has been reviewed, Any High Signal Events
+"Activity" = per environment: events, sources and peak; "Any High Signal Events" = rows with status Detected
+(High first), with date, environment, service and source kind (and source names unless --no-names).
+Reads local files only. preprod/prod output holds environment data: keep it internal.
+"""
+import argparse
+import collections
+import csv
+import getpass
+import os
+import sys
+
+ENV_ORDER = ["dev", "staging", "preprod", "prod"]
+
+# (Signal Type, Activity Type, Activity Location, activities in the app-attacks CSV, what was reviewed, added?)
+ROWS = [
+    ("DDOS", "login volume", "Login API - CW Logs (login audit) + load balancer access logs",
+     ["Login volume (login/MFA POSTs)", "Failed logins (401/403/429)", "Failed logins (login audit)"],
+     "Login/MFA POSTs per source IP per 10 min (flag >= 20), failed logins per hour (flag >= 50) on both load "
+     "balancers; failed logins per IP per day in the login API audit log (flag >= 10). Service-to-service hops "
+     "inside the VPC excluded.", False),
+    ("DDOS", "directory buster", "Load balancer access logs (S3) + CW Logs (app 404s)",
+     ["Directory busting"],
+     "Different paths answered 404 from one source IP within 10 min (flag >= 30), public and private load balancer.",
+     False),
+    ("DDOS", "folder enumeration", "Load balancer access logs (S3) + CW Logs",
+     ["Folder / ID enumeration"],
+     "Different IDs requested under one path by one source IP in a day (flag >= 50 with >= 30% answered "
+     "401/403/404).", False),
+    ("SQL Injection", "injection payloads", "Load balancer access logs (S3) + app access logs (CW Logs)",
+     ["SQL Injection"],
+     "URL path, query string and user agent (decoded twice) matched against SQL injection patterns (union select, "
+     "or 1=1, sleep/pg_sleep, information_schema, stacked queries, comments); app access log checked for payloads "
+     "that reached a service and the status it returned.", False),
+    ("Cross Site Injection", "script payloads (XSS)", "Load balancer access logs (S3) + app access logs (CW Logs)",
+     ["Cross-Site Scripting (XSS)"],
+     "URL and user agent matched against XSS patterns (<script, javascript:, on*= handlers, svg/img/iframe "
+     "payloads, document.cookie, alert()); app access log checked for payloads that reached a service.", False),
+    # suggested additions
+    ("DDOS", "request flood / traffic spike", "Load balancer access logs (S3)",
+     ["Request flood (one source)", "Site-wide traffic spike"],
+     "Requests per source IP per minute (flag >= 300, callers inside the VPC excluded); whole-site requests per "
+     "minute (flag >= 1000 and > 10x the normal minute).", True),
+    ("Brute Force / Credential Stuffing", "password spraying, MFA failures, account takeover",
+     "Login API - CW Logs (login audit)",
+     ["Password spraying (one IP, many users)", "MFA failures", "Possible account takeover"],
+     "Login audit events: one IP failing for >= 5 different users in a day; >= 5 failed MFA codes for one user; "
+     "password success after >= 5 failures for the same user.", True),
+    ("Path Traversal / File Inclusion", "traversal payloads", "Load balancer access logs (S3) + app access logs",
+     ["Path Traversal / File Inclusion"], "../, /etc/passwd, win.ini, php:// and similar in the request.", True),
+    ("Command Injection", "command payloads", "Load balancer access logs (S3) + app access logs",
+     ["Command Injection"], "; id, | sh, $(...), backticks and similar in the request.", True),
+    ("SSRF", "internal / metadata URLs", "Load balancer access logs (S3) + app access logs",
+     ["SSRF / Cloud Metadata"], "169.254.169.254, file://, gopher:// and similar in the request.", True),
+    ("Log4Shell / Template Injection", "template payloads", "Load balancer access logs (S3) + app access logs",
+     ["Log4Shell / Template Injection"], "${jndi:, ${env:, {{...}} and similar in the request or user agent.", True),
+    ("Reconnaissance", "scanner tools", "Load balancer access logs (S3)",
+     ["Scanner tool user agent"], "User agents of scanning tools (sqlmap, nikto, nmap, nuclei, gobuster, ffuf, "
+     "burp, zap, ...).", True),
+    ("Protocol Abuse", "unusual methods / oversized URLs", "Load balancer access logs (S3)",
+     ["Unusual HTTP method", "Oversized URL (> 8000 chars)"], "TRACE, PROPFIND and other unusual HTTP methods; "
+     "URLs over 8000 characters.", True),
+]
+SHORT = {"Login volume (login/MFA POSTs)": "login/MFA attempts", "Failed logins (401/403/429)": "failed at load balancer",
+         "Failed logins (login audit)": "failed in login API log", "Directory busting": "requests in scanning bursts",
+         "Folder / ID enumeration": "requests in enumeration", "Request flood (one source)": "requests in floods",
+         "Site-wide traffic spike": "requests in site-wide spikes", "Password spraying (one IP, many users)": "spraying attempts",
+         "MFA failures": "failed MFA codes", "Possible account takeover": "possible takeovers",
+         "Scanner tool user agent": "scanner requests", "Unusual HTTP method": "unusual-method requests",
+         "Oversized URL (> 8000 chars)": "oversized URLs", "Payload reached the service": "payloads reached a service"}
+MAXU = {"Login volume (login/MFA POSTs)": "per IP in 10 min", "Failed logins (401/403/429)": "per hour",
+        "Failed logins (login audit)": "per IP per day", "Directory busting": "different 404 paths per IP in 10 min",
+        "Folder / ID enumeration": "different IDs per path per IP", "Request flood (one source)": "requests/min from one IP",
+        "Site-wide traffic spike": "requests/min site-wide", "MFA failures": "per user per day"}
+OUT_COLS = ["Application", "Traffic Type", "Resource Type", "Signal Type", "Activity Type", "Activity Location",
+            "Owner", "All Envs", "Scope (Last 1 week)", "Activity", "What has been reviewed",
+            "Any High Signal Events"]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("csv", nargs="+")
+    ap.add_argument("--out", default="app-signals-summary.csv")
+    ap.add_argument("--owner", default=getpass.getuser(), help="Owner column (default: your login name)")
+    ap.add_argument("--no-names", action="store_true", help="leave IPs and host names out of the events column")
+    a = ap.parse_args()
+
+    need = {"Date (UTC)", "Environment", "Application", "Signal Type", "Activity Type", "Event Count", "Status"}
+    rows = []
+    for f in a.csv:
+        try:
+            with open(os.path.expanduser(f), encoding="utf-8-sig") as fh:
+                rd = csv.DictReader(fh)
+                if not need <= set(rd.fieldnames or []):
+                    print(f"signals-summary: skipped {f} (not a main app-attacks --csv file)", file=sys.stderr)
+                    continue
+                rows += list(rd)
+        except OSError as e:
+            sys.exit(f"signals-summary: {e}")
+    if not rows:
+        sys.exit("signals-summary: no app-attacks --csv rows in the given files")
+    app = ", ".join(sorted({r["Application"] for r in rows if r["Application"]})) or "-"
+    envs = sorted({r["Environment"] for r in rows}, key=lambda e: (ENV_ORDER.index(e) if e in ENV_ORDER else 9, e))
+    dates = sorted({r["Date (UTC)"] for r in rows})
+    scope = f"{dates[0]} to {dates[-1]} (UTC)"
+
+    out = []
+    for sig, act, loc, acts, reviewed, added in ROWS:
+        def match(r):
+            if r["Signal Type"] == "Baseline":
+                return False
+            return r["Activity Type"] in acts or (r["Signal Type"] in acts)
+        sel = [r for r in rows if match(r)]
+        checked = sorted({r["Environment"] for r in sel if not r["Status"].startswith("Not checked")},
+                         key=lambda e: ENV_ORDER.index(e) if e in ENV_ORDER else 9)
+        not_checked = sorted({r["Environment"] for r in sel if r["Status"].startswith("Not checked")} - set(checked))
+        parts = []
+        for env in envs:
+            er = [r for r in sel if r["Environment"] == env]
+            if not er:
+                continue
+            bits = []
+            for actname in sorted({r["Activity Type"] for r in er}, key=lambda x: (acts.index(x) if x in acts else 99, x)):
+                ar = [r for r in er if r["Activity Type"] == actname]
+                ev = sum(int(r["Event Count"] or 0) for r in ar)
+                det = sum(1 for r in ar if r["Status"] == "Detected")
+                pk = max((int(r["Peak"]) for r in ar if (r.get("Peak") or "").isdigit()), default=0)
+                short = SHORT.get(actname, "events")
+                mx = f"max {pk} {MAXU[actname]}" if pk and actname in MAXU else ""
+                if ev:
+                    bits.append(f"{ev} {short}" + (f", {det} detected" if det else "") + (f" ({mx})" if mx else ""))
+                elif mx:
+                    bits.append(f"none over threshold ({mx})")
+            parts.append(f"{env}: " + ("; ".join(bits) if bits else "none observed"))
+        high = []
+        for r in sorted((r for r in sel if r["Status"] == "Detected"),
+                        key=lambda r: (r["Severity"] != "High", r["Date (UTC)"])):
+            names = "" if a.no_names else (r.get("Source Names") or "")
+            high.append(f"{r['Severity'] or '-'}: {r['Date (UTC)']} {r['Environment']} {r['Service']} - "
+                        f"{r['Activity Type']}, {r['Event Count']} requests from {r['Source Kind'] or '-'}"
+                        + (f" ({names})" if names else ""))
+        nh = sum(1 for h in high if h.startswith("High"))
+        if not high:
+            verdict = "No"
+        elif nh:
+            verdict = f"Yes - {nh} high" + (f", {len(high) - nh} medium/low" if len(high) > nh else "") + ": " \
+                + " | ".join(high[:6])
+        else:
+            verdict = f"No high; {len(high)} medium/low: " + " | ".join(high[:6])
+        out.append({"Application": app, "Traffic Type": "Ingress Only", "Resource Type": "App",
+                    "Signal Type": sig, "Activity Type": act, "Activity Location": loc, "Owner": a.owner,
+                    "All Envs": ", ".join(checked) + (f" (not checked: {', '.join(not_checked)})" if not_checked else ""),
+                    "Scope (Last 1 week)": scope, "Activity": " | ".join(parts),
+                    "What has been reviewed": reviewed, "Any High Signal Events": verdict})
+    path = os.path.expanduser(a.out)
+    with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.DictWriter(fh, fieldnames=OUT_COLS)
+        w.writeheader()
+        w.writerows(out)
+    print(f"{path}: {len(out)} rows, environments: {', '.join(envs)}, scope {scope}")
+    for r in out:
+        print(f"  {r['Signal Type'][:20]:<21}{r['Activity Type'][:28]:<29}{r['Any High Signal Events'][:70]}")
+
+
+if __name__ == "__main__":
+    main()

@@ -43,7 +43,7 @@ Conventions:
 - Scripts that change things are **dry run / read-only by default** and need an explicit flag (`--apply`, `--delete`, `--import`). Keep it that way for new scripts.
 - Every script supports `--help`. `cert-import` instead uses no arguments, `help` or `guide`.
 - `git-prune-merged` is run as the git subcommand `git prune-merged`. For its help, run `git-prune-merged --help`, because `git prune-merged --help` looks for a man page that doesn't exist.
-- Exit codes: 2 = config or usage error. `ecs-wait` uses 0 = healthy, 2 = tasks failing, 1 = timeout.
+- Exit codes: 2 = config or usage error. `ecs-wait` uses 0 = healthy, 2 = tasks failing, 1 = timeout. The report scripts (`traffic-report`, `db-activity`, `app-attacks`) use 0 = nothing unusual, 1 = no data, 2 = something flagged or a source unreadable; `api-endpoints` and `logs-csv` use 2 = some environment or query failed. Each `--help` states its codes.
 
 `tools/systemd/` holds reference copies of the `daily-brief` user timer (weekdays 09:00; the time zone is set only in the live copy), which runs `daily-brief-save`. The live copies are in `~/.config/systemd/user/`. After changing them, run `systemctl --user daemon-reload`.
 
