@@ -34,6 +34,15 @@ Every script explains itself: `<script> --help` (cert-import: no arguments, `hel
 | `secret-check <env>/<svc>` | Checks a Secrets Manager secret's values without printing them (length and hash only) | No |
 | `cert-import <env> [bundle] [--import]` | Splits a certificate bundle, checks it, and imports it into ACM over the same ARN | **Yes, with `--import`** (asks first) |
 
+**Inventory scripts** (`tools/inventory/`, not linked in `~/.local/bin`; see `tools/inventory/README.md`). Without `-p`, they cover every account in `$IAC_REPO/.github/terraform-accounts.conf`.
+
+| Script | What it does | Changes anything? |
+|---|---|---|
+| `tools/inventory/vpc_inventory.sh [-p prof] [-f csv]` | Every VPC per account: name, ID, CIDR, default or not | No |
+| `tools/inventory/ec2_inventory.sh [-p prof] [-s running,stopped] [-f csv]` | Every EC2 instance, any state: used by ECS / EKS / ASG / standalone, IaC tags, ECS cluster, agent, tasks | No |
+| `tools/inventory/ecs_instance_inventory.sh [-p prof] [-f csv]` | Only instances registered to an ECS cluster (shorter view of the above) | No |
+| `tools/inventory/replace_ecs_instances.sh -p prof -c cluster [-n] [-y]` | Replaces ECS hosts **one at a time** (drain, terminate, wait for the replacement). `roll-ecs-hosts` does the same in one batch | **Yes** (`-n` = dry run) |
+
 Helpers (not run directly): `_cfg.sh` (bash loader), `_cfg.py` (Python loader), `_alblogs.py` (load balancer access logs from S3, edge proxy ranges) and `_net.py` (Logs Insights queries, network interface labels, known sources).
 
 Outside `tools/bin/` (not symlinked, doesn't read the config): `scripts/collect_review_evidence.py --output-dir DIR …` collects read-only evidence for a security review (S3, RDS, ECS, CloudTrail settings via `get-*`/`describe-*` calls; WAF, IdP and CSPM exports given as files) and writes a `summary.md`. `--help` lists the inputs. Changes anything? No (writes only to `--output-dir`).
