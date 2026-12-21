@@ -41,6 +41,7 @@ Every script explains itself: `<script> --help` (cert-import: no arguments, `hel
 | `tools/inventory/vpc_inventory.sh [-p prof] [-f csv]` | Every VPC per account: name, ID, CIDR, default or not | No |
 | `tools/inventory/ec2_inventory.sh [-p prof] [-s running,stopped] [-f csv]` | Every EC2 instance, any state: used by ECS / EKS / ASG / standalone, IaC tags, ECS cluster, agent, tasks | No |
 | `tools/inventory/ecs_instance_inventory.sh [-p prof] [-f csv]` | Only instances registered to an ECS cluster (shorter view of the above) | No |
+| `tools/inventory/cmdb_ecs_servers.sh [-e env,env] [-s states] [-o file | -d dir]` | ServiceNow CMDB upload CSV of the Bolt ECS cluster hosts (registered + ASG), one row per host (`-d` = one file per env): Name tag, hostname, instance, IP, type, OS from the AMI, environment, AS number per env, plus the fixed CMDB values (owners, BA, LeanIX, support group…) set at the top of the script | No |
 | `tools/inventory/replace_ecs_instances.sh -p prof -c cluster [-n] [-y]` | Replaces ECS hosts **one at a time** (drain, terminate, wait for the replacement). `roll-ecs-hosts` does the same in one batch | **Yes** (`-n` = dry run) |
 
 Helpers (not run directly): `_cfg.sh` (bash loader), `_cfg.py` (Python loader), `_alblogs.py` (load balancer access logs from S3, edge proxy ranges) and `_net.py` (Logs Insights queries, network interface labels, known sources).
