@@ -1,0 +1,363 @@
+#!/usr/bin/python3 -I
+"""encryption-report: which resources are encrypted at rest, with which kind of key, and how a switch to a CMK works.
+
+  encryption-report dev                      # Bolt resources (name/ARN contains NAME_FILTER) in dev
+  encryption-report dev staging preprod prod
+  encryption-report prod --all               # every resource in the account, not only Bolt (listing only)
+  encryption-report dev --csv enc-dev.csv    # also write a CSV (one row per resource)
+  encryption-report dev --only rds,s3        # some services only
+
+Encryption column:
+  NONE           not encrypted at rest
+  AWS-owned      AWS owned key (not visible in your account; DynamoDB default, SQS SSE-SQS, SNS/ECR default)
+  SSE-S3         S3 managed keys (AES256)
+  AWS-managed    AWS managed KMS key in your account (aws/rds, aws/secretsmanager, aws/ebs, ...)
+  CMK            customer managed KMS key (alias shown)
+  CMK(other)     KMS key in another account, or not readable with this profile
+
+"Switch to CMK" says whether the change is in place or needs a new resource, and what happens to existing data.
+
+Services: rds (instances, clusters, manual snapshots), s3, secrets, logs, ebs (volumes + account default),
+sns, sqs, dynamodb, ecr, efs, elasticache, backup, ssm (SecureString parameters).
+Read-only: only describe/list/get calls. Prints no secret values. Exit: 0 all CMK, 1 something not on a CMK, 2 errors.
+"""
+import argparse
+import csv
+import os
+import sys
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+
+CFG = Config(region_name=cfg.region, retries={"max_attempts": 8, "mode": "adaptive"})
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+SWITCH = {
+    "rds": "NEW RESOURCE: snapshot -> copy snapshot with CMK -> restore new instance -> cut over (downtime; new endpoint unless renamed). "
+           "Terraform: changing kms_key_id forces replacement = empty new DB, never apply that.",
+    "rds-cluster": "NEW RESOURCE: snapshot -> copy with CMK -> restore new cluster -> cut over (same caveats as rds).",
+    "rds-snapshot": "Copy the snapshot with --kms-key-id (new snapshot); the old one keeps its key.",
+    "s3": "IN PLACE: change default encryption (bucket key on). Only NEW objects get the CMK; old objects stay readable as they are. "
+          "Re-encrypt old ones with copy-in-place / S3 Batch Operations. Readers+writers need kms:Decrypt/GenerateDataKey.",
+    "s3-alb": "Keep SSE-S3: ALB access logs do not support SSE-KMS.",
+    "secrets": "IN PLACE: update-secret --kms-key-id; AWSCURRENT/AWSPENDING/AWSPREVIOUS are re-encrypted. "
+               "Task execution roles need kms:Decrypt on the CMK or tasks fail to start.",
+    "logs": "IN PLACE: associate-kms-key; only NEW log events use it, old events stay readable. Key policy must allow logs.<region>.amazonaws.com.",
+    "ebs": "NEW RESOURCE: snapshot -> copy with CMK -> new volume. ECS hosts: set the key in the launch template, then replace hosts (drain).",
+    "ebs-default": "IN PLACE (account setting): only NEW volumes. Existing volumes keep their key.",
+    "sns": "IN PLACE: set KmsMasterKeyId; new messages only. Publishers need kms:GenerateDataKey/Decrypt (CloudWatch alarms via key policy).",
+    "sqs": "IN PLACE: set KmsMasterKeyId; messages already in the queue stay readable. Producers/consumers need KMS permissions.",
+    "dynamodb": "IN PLACE: update-table SSESpecification, online, table stays available.",
+    "ecr": "NEW RESOURCE: encryption is fixed at repo creation. New repo with CMK, push images again, switch the task definitions.",
+    "efs": "NEW RESOURCE: new file system with CMK, copy data (DataSync), switch mounts.",
+    "elasticache": "NEW RESOURCE: backup -> restore into a new replication group with CMK -> switch endpoint.",
+    "backup": "NEW RESOURCE: vault key is fixed. New vault with CMK; existing recovery points keep their key until they expire.",
+    "ssm": "IN PLACE: put-parameter --overwrite --key-id (new version uses the CMK).",
+}
+
+
+class Kms:
+    """Classify KMS key ids/ARNs/aliases as AWS-managed or CMK, with alias names."""
+
+    def __init__(self, sess):
+        self.c = sess.client("kms", config=CFG)
+        self.alias_by_key, self.key_by_alias, self.cache = {}, {}, {}
+        try:
+            for page in self.c.get_paginator("list_aliases").paginate():
+                for a in page["Aliases"]:
+                    if a.get("TargetKeyId"):
+                        self.alias_by_key.setdefault(a["TargetKeyId"], a["AliasName"])
+                        self.key_by_alias[a["AliasName"]] = a["TargetKeyId"]
+        except (ClientError, BotoCoreError):
+            pass
+
+    def classify(self, key):
+        if not key:
+            return "AWS-managed", ""
+        k = key.split("/")[-1] if ":alias/" not in key and not key.startswith("alias/") else key
+        if k.startswith("alias/") or ":alias/" in k:
+            name = "alias/" + k.split("alias/", 1)[1]
+            if name.startswith("alias/aws/"):
+                return "AWS-managed", name
+            k = self.key_by_alias.get(name, k)
+        if k in self.cache:
+            return self.cache[k]
+        try:
+            md = self.c.describe_key(KeyId=key if key.startswith("arn:") else k)["KeyMetadata"]
+            kid = md["KeyId"]
+            alias = self.alias_by_key.get(kid, kid)
+            res = ("AWS-managed" if md["KeyManager"] == "AWS" else "CMK", alias)
+        except (ClientError, BotoCoreError):
+            res = ("CMK(other)", key)
+        self.cache[k] = res
+        return res
+
+
+def collect(env, sess, only, all_res):
+    name_f = cfg.get("NAME_FILTER", "bolt").lower()
+    kms = Kms(sess)
+    rows, errors = [], []
+
+    def keep(*names):
+        return all_res or any(name_f in (n or "").lower() for n in names)
+
+    def add(svc, res, enc, key="", switch=None, note=""):
+        rows.append({"env": env, "service": svc, "resource": res, "encryption": enc, "key": key,
+                     "switch_to_cmk": "" if enc == "CMK" else SWITCH.get(switch or svc, ""), "note": note})
+
+    def kmsrow(svc, res, keyid, switch=None, note=""):
+        enc, alias = kms.classify(keyid)
+        add(svc, res, enc, alias, switch, note)
+
+    def run(svc, fn):
+        if only and svc not in only:
+            return
+        try:
+            fn()
+        except (ClientError, BotoCoreError) as e:
+            errors.append(f"{svc}: {e}")
+
+    def rds():
+        c = sess.client("rds", config=CFG)
+        for p in c.get_paginator("describe_db_instances").paginate():
+            for d in p["DBInstances"]:
+                if d.get("DBClusterIdentifier") or not keep(d["DBInstanceIdentifier"]):
+                    continue
+                if d.get("StorageEncrypted"):
+                    kmsrow("rds", d["DBInstanceIdentifier"], d.get("KmsKeyId"), note=d["Engine"])
+                else:
+                    add("rds", d["DBInstanceIdentifier"], "NONE", note=d["Engine"])
+        for p in c.get_paginator("describe_db_clusters").paginate():
+            for d in p["DBClusters"]:
+                if keep(d["DBClusterIdentifier"]):
+                    if d.get("StorageEncrypted"):
+                        kmsrow("rds", d["DBClusterIdentifier"], d.get("KmsKeyId"), "rds-cluster", d["Engine"])
+                    else:
+                        add("rds", d["DBClusterIdentifier"], "NONE", switch="rds-cluster", note=d["Engine"])
+        for p in c.get_paginator("describe_db_snapshots").paginate(SnapshotType="manual"):
+            for s in p["DBSnapshots"]:
+                if keep(s["DBSnapshotIdentifier"], s.get("DBInstanceIdentifier")):
+                    if s.get("Encrypted"):
+                        kmsrow("rds", "snapshot:" + s["DBSnapshotIdentifier"], s.get("KmsKeyId"), "rds-snapshot")
+                    else:
+                        add("rds", "snapshot:" + s["DBSnapshotIdentifier"], "NONE", switch="rds-snapshot")
+
+    def s3():
+        c = sess.client("s3", config=CFG)
+        for b in c.list_buckets()["Buckets"]:
+            n = b["Name"]
+            if not keep(n):
+                continue
+            try:
+                loc = c.get_bucket_location(Bucket=n).get("LocationConstraint") or "us-east-1"
+            except ClientError:
+                loc = "?"
+            if loc not in (cfg.region, "?"):
+                continue
+            alb = "alb" in n.lower() and "log" in n.lower()
+            try:
+                r = c.get_bucket_encryption(Bucket=n)["ServerSideEncryptionConfiguration"]["Rules"][0]
+                d = r["ApplyServerSideEncryptionByDefault"]
+                note = "bucket key on" if r.get("BucketKeyEnabled") else ""
+                if d["SSEAlgorithm"].startswith("aws:kms"):
+                    kmsrow("s3", n, d.get("KMSMasterKeyID") or "alias/aws/s3", "s3-alb" if alb else "s3", note)
+                else:
+                    add("s3", n, "SSE-S3", switch="s3-alb" if alb else "s3", note=note)
+            except ClientError as e:
+                if "ServerSideEncryptionConfigurationNotFound" in str(e):
+                    add("s3", n, "SSE-S3", switch="s3", note="no explicit config (S3 default)")
+                else:
+                    errors.append(f"s3 {n}: {e.response['Error']['Code']}")
+
+    def secrets():
+        c = sess.client("secretsmanager", config=CFG)
+        for p in c.get_paginator("list_secrets").paginate():
+            for s in p["SecretList"]:
+                if keep(s["Name"]) or all_res:
+                    kmsrow("secrets", s["Name"], s.get("KmsKeyId") or "alias/aws/secretsmanager")
+
+    def logs():
+        c = sess.client("logs", config=CFG)
+        for p in c.get_paginator("describe_log_groups").paginate():
+            for g in p["logGroups"]:
+                if keep(g["logGroupName"]):
+                    if g.get("kmsKeyId"):
+                        kmsrow("logs", g["logGroupName"], g["kmsKeyId"])
+                    else:
+                        add("logs", g["logGroupName"], "AWS-owned", note="CloudWatch Logs default encryption")
+
+    def ebs():
+        c = sess.client("ec2", config=CFG)
+        on = c.get_ebs_encryption_by_default()["EbsEncryptionByDefault"]
+        if on:
+            kmsrow("ebs", "(account default)", c.get_ebs_default_kms_key_id()["KmsKeyId"], "ebs-default")
+        else:
+            add("ebs", "(account default)", "NONE", switch="ebs-default", note="default encryption off: new volumes depend on the launch template")
+        for p in c.get_paginator("describe_volumes").paginate():
+            for v in p["Volumes"]:
+                tags = {t["Key"]: t["Value"] for t in v.get("Tags", [])}
+                att = ",".join(a["InstanceId"] for a in v.get("Attachments", []))
+                label = tags.get("Name") or v["VolumeId"]
+                if not keep(label, *tags.values()):
+                    continue
+                res = f"{v['VolumeId']} {label if label != v['VolumeId'] else ''}".strip()
+                if v.get("Encrypted"):
+                    kmsrow("ebs", res, v.get("KmsKeyId"), note=att)
+                else:
+                    add("ebs", res, "NONE", note=att)
+
+    def sns():
+        c = sess.client("sns", config=CFG)
+        for p in c.get_paginator("list_topics").paginate():
+            for t in p["Topics"]:
+                arn = t["TopicArn"]
+                if keep(arn):
+                    k = c.get_topic_attributes(TopicArn=arn)["Attributes"].get("KmsMasterKeyId")
+                    if k:
+                        kmsrow("sns", arn.split(":")[-1], k)
+                    else:
+                        add("sns", arn.split(":")[-1], "NONE", note="SNS stores messages encrypted on AWS disks only")
+
+    def sqs():
+        c = sess.client("sqs", config=CFG)
+        for p in c.get_paginator("list_queues").paginate():
+            for url in p.get("QueueUrls", []):
+                if keep(url):
+                    a = c.get_queue_attributes(QueueUrl=url, AttributeNames=["KmsMasterKeyId", "SqsManagedSseEnabled"])["Attributes"]
+                    n = url.rsplit("/", 1)[-1]
+                    if a.get("KmsMasterKeyId"):
+                        kmsrow("sqs", n, a["KmsMasterKeyId"])
+                    else:
+                        add("sqs", n, "AWS-owned" if a.get("SqsManagedSseEnabled") == "true" else "NONE")
+
+    def dynamodb():
+        c = sess.client("dynamodb", config=CFG)
+        for p in c.get_paginator("list_tables").paginate():
+            for t in p["TableNames"]:
+                if keep(t):
+                    sse = c.describe_table(TableName=t)["Table"].get("SSEDescription")
+                    if sse and sse.get("KMSMasterKeyArn"):
+                        kmsrow("dynamodb", t, sse["KMSMasterKeyArn"])
+                    else:
+                        add("dynamodb", t, "AWS-owned")
+
+    def ecr():
+        c = sess.client("ecr", config=CFG)
+        for p in c.get_paginator("describe_repositories").paginate():
+            for r in p["repositories"]:
+                if keep(r["repositoryName"]):
+                    e = r.get("encryptionConfiguration", {})
+                    if e.get("encryptionType", "AES256").startswith("KMS"):
+                        kmsrow("ecr", r["repositoryName"], e.get("kmsKey") or "alias/aws/ecr")
+                    else:
+                        add("ecr", r["repositoryName"], "AWS-owned", note="AES256")
+
+    def efs():
+        c = sess.client("efs", config=CFG)
+        for p in c.get_paginator("describe_file_systems").paginate():
+            for f in p["FileSystems"]:
+                n = f.get("Name") or f["FileSystemId"]
+                if keep(n):
+                    (kmsrow("efs", n, f.get("KmsKeyId")) if f.get("Encrypted") else add("efs", n, "NONE"))
+
+    def elasticache():
+        c = sess.client("elasticache", config=CFG)
+        for p in c.get_paginator("describe_replication_groups").paginate():
+            for g in p["ReplicationGroups"]:
+                n = g["ReplicationGroupId"]
+                if keep(n):
+                    tr = "in transit on" if g.get("TransitEncryptionEnabled") else "in transit OFF"
+                    if g.get("AtRestEncryptionEnabled"):
+                        kmsrow("elasticache", n, g.get("KmsKeyId") or "alias/aws/elasticache", note=tr)
+                    else:
+                        add("elasticache", n, "NONE", note=tr)
+
+    def backup():
+        c = sess.client("backup", config=CFG)
+        for p in c.get_paginator("list_backup_vaults").paginate():
+            for v in p["BackupVaultList"]:
+                if keep(v["BackupVaultName"]) or v["BackupVaultName"] == "Default":
+                    kmsrow("backup", v["BackupVaultName"], v.get("EncryptionKeyArn"),
+                           note=f"{v.get('NumberOfRecoveryPoints', 0)} recovery points")
+
+    def ssm():
+        c = sess.client("ssm", config=CFG)
+        flt = [{"Key": "Type", "Option": "Equals", "Values": ["SecureString"]}]
+        for p in c.get_paginator("describe_parameters").paginate(ParameterFilters=flt):
+            for prm in p["Parameters"]:
+                if keep(prm["Name"]):
+                    kmsrow("ssm", prm["Name"], prm.get("KeyId") or "alias/aws/ssm")
+
+    for svc, fn in [("rds", rds), ("s3", s3), ("secrets", secrets), ("logs", logs), ("ebs", ebs), ("sns", sns),
+                    ("sqs", sqs), ("dynamodb", dynamodb), ("ecr", ecr), ("efs", efs), ("elasticache", elasticache),
+                    ("backup", backup), ("ssm", ssm)]:
+        run(svc, fn)
+    return rows, errors
+
+
+def colour(enc):
+    return C["ok"] if enc == "CMK" else C["bad"] if enc == "NONE" else C["warn"]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("envs", nargs="+")
+    ap.add_argument("--all", action="store_true", help="every resource in the account, not only NAME_FILTER matches")
+    ap.add_argument("--only", help="comma list of services (rds,s3,secrets,logs,ebs,sns,sqs,dynamodb,ecr,efs,elasticache,backup,ssm)")
+    ap.add_argument("--csv", help="write all rows to this CSV file")
+    ap.add_argument("--no-switch", action="store_true", help="hide the 'switch to CMK' lines")
+    a = ap.parse_args()
+    only = set(a.only.split(",")) if a.only else None
+
+    all_rows, worst = [], 0
+    for env in a.envs:
+        cfg.check_env(env)
+        sess = boto3.Session(profile_name=cfg.profile(env))
+        print(f"\n{C['b']}== {env} ({cfg.profile(env)}){' all resources' if a.all else ''} =={C['0']}")
+        rows, errors = collect(env, sess, only, a.all)
+        all_rows += rows
+        seen_switch = set()
+        for svc in dict.fromkeys(r["service"] for r in rows):
+            grp = [r for r in rows if r["service"] == svc]
+            counts = {}
+            for r in grp:
+                counts[r["encryption"]] = counts.get(r["encryption"], 0) + 1
+            print(f"\n {C['b']}{svc}{C['0']}  " + ", ".join(f"{colour(k)}{k} {v}{C['0']}" for k, v in sorted(counts.items())))
+            for r in grp:
+                key = f" {C['dim']}{r['key']}{C['0']}" if r["key"] else ""
+                note = f" {C['dim']}({r['note']}){C['0']}" if r["note"] else ""
+                print(f"   {colour(r['encryption'])}{r['encryption']:<11}{C['0']} {r['resource']}{key}{note}")
+            if not a.no_switch:
+                for sw in dict.fromkeys(r["switch_to_cmk"] for r in grp if r["switch_to_cmk"]):
+                    if sw not in seen_switch:
+                        seen_switch.add(sw)
+                        print(f"   {C['dim']}-> switch to CMK: {sw}{C['0']}")
+        for e in errors:
+            print(f" {C['bad']}! {e}{C['0']}")
+        if errors:
+            worst = 2
+        elif any(r["encryption"] != "CMK" for r in rows):
+            worst = max(worst, 1)
+        tot = {}
+        for r in rows:
+            tot[r["encryption"]] = tot.get(r["encryption"], 0) + 1
+        print(f"\n {C['b']}total{C['0']}: " + ", ".join(f"{k} {v}" for k, v in sorted(tot.items())))
+
+    if a.csv:
+        with open(a.csv, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["env", "service", "resource", "encryption", "key", "note", "switch_to_cmk"])
+            w.writeheader()
+            w.writerows(all_rows)
+        print(f"\nCSV: {a.csv} ({len(all_rows)} rows)")
+    return worst
+
+
+if __name__ == "__main__":
+    sys.exit(main())
