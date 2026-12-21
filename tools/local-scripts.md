@@ -31,6 +31,7 @@ Every script explains itself: `<script> --help` (cert-import: no arguments, `hel
 | `api-endpoints [env...] [--observed 7d] [--out PREFIX]` | API endpoint inventory, public and private, all environments by default. `-routes.csv`: every listener rule (exposure, listener, certificate names, priority, host/path/method conditions, action, target group, ECS service, container port, health check, healthy targets) plus DNS names (Route 53 records + PUBLIC_HOST_<env>); load balancers not starting with `ALB_NAME_PREFIX_PATTERN` are marked. `-observed.csv` (with `--observed`): host + method + path template actually called, per service, with status mix, client IPs, first/last seen | No |
 | `logs-csv <env> [--since 7d] [--row LOGINS] [--max-rows N] [--out DIR] [--from-plan plan.json]` | Saves every LOGS dashboard panel (logins, app requests, database, network, SFTP) as one CSV per panel, using the dashboard's saved queries so the numbers match the dashboard. Before the dashboard is applied, `--from-plan` reads the queries from `terraform show -json <plan>`. Times in UTC; files open in Excel | No |
 | `sftp-activity <env> [--user u] [--since 7d] [--files]` | Who used our SFTP server(s): logins, source IPs, clients, uploads/downloads, deletes/renames, errors, auth failures (Transfer structured logs, Logs Insights). `--files` adds paths | No |
+| `encryption-report <env>... [--all] [--only rds,s3,...] [--csv FILE]` | Encryption at rest per resource (RDS + manual snapshots, S3, Secrets Manager, log groups, EBS volumes + account default, SNS, SQS, DynamoDB, ECR, EFS, ElastiCache, Backup vaults, SSM SecureString): NONE / AWS-owned / SSE-S3 / AWS-managed / CMK with the key alias, plus how a switch to a CMK works for that service (in place or new resource, what happens to existing data). Bolt resources only unless `--all`. Exit 1 if anything is not on a CMK | No |
 | `secret-check <env>/<svc>` | Checks a Secrets Manager secret's values without printing them (length and hash only) | No |
 | `cert-import <env> [bundle] [--import]` | Splits a certificate bundle, checks it, and imports it into ACM over the same ARN | **Yes, with `--import`** (asks first) |
 
@@ -41,7 +42,6 @@ Every script explains itself: `<script> --help` (cert-import: no arguments, `hel
 | `tools/inventory/vpc_inventory.sh [-p prof] [-f csv]` | Every VPC per account: name, ID, CIDR, default or not | No |
 | `tools/inventory/ec2_inventory.sh [-p prof] [-s running,stopped] [-f csv]` | Every EC2 instance, any state: used by ECS / EKS / ASG / standalone, IaC tags, ECS cluster, agent, tasks | No |
 | `tools/inventory/ecs_instance_inventory.sh [-p prof] [-f csv]` | Only instances registered to an ECS cluster (shorter view of the above) | No |
-| `tools/inventory/cmdb_ecs_servers.sh [-e env,env] [-s states] [-o file | -d dir]` | ServiceNow CMDB upload CSV of the Bolt ECS cluster hosts (registered + ASG), one row per host (`-d` = one file per env): Name tag, hostname, instance, IP, type, OS from the AMI, environment, AS number per env, plus the fixed CMDB values (owners, BA, LeanIX, support group…) set at the top of the script | No |
 | `tools/inventory/replace_ecs_instances.sh -p prof -c cluster [-n] [-y]` | Replaces ECS hosts **one at a time** (drain, terminate, wait for the replacement). `roll-ecs-hosts` does the same in one batch | **Yes** (`-n` = dry run) |
 
 Helpers (not run directly): `_cfg.sh` (bash loader), `_cfg.py` (Python loader), `_alblogs.py` (load balancer access logs from S3, edge proxy ranges) and `_net.py` (Logs Insights queries, network interface labels, known sources).
@@ -152,3 +152,4 @@ The load balancer access logs (client IP, URL, user agent) are in S3, not CloudW
   After changing them: `systemctl --user daemon-reload`.
 - **Repo:** this folder goes into a *private* personal repo. `config.env` is never committed, only the example.
   See [git/personal-repo-two-github-accounts.md](../git/personal-repo-two-github-accounts.md).
+ 
