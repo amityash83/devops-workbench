@@ -1,0 +1,511 @@
+#!/usr/bin/python3 -I
+"""claude-backup: back up Claude Code's user setup (and optionally sessions) to one archive; restore it elsewhere.
+
+  claude-backup                          # back up to BACKUP_DIR (config) — settings, skills, memory, workbench config
+  claude-backup --with-sessions          # also the conversation transcripts (large; may hold sensitive data)
+  claude-backup --to /mnt/share/backups  # another folder
+  claude-backup --encrypt                # AES-256 via openssl; passphrase from BACKUP_PASSPHRASE_FILE or prompt
+  claude-backup --list                   # backups in BACKUP_DIR
+  claude-backup --show FILE              # what is inside (manifest), nothing extracted
+  claude-backup --restore FILE           # DRY RUN: what would be written where on this machine
+  claude-backup --restore FILE --apply   # restore; every file it would overwrite is first copied to
+                                         # ~/.claude-restore-<time>/ so the restore can be undone
+
+What goes in (an include list; anything not listed stays out):
+  claude/      ~/.claude: CLAUDE.md, settings.json, keybindings.json, top-level *.sh/*.py (status line),
+               hooks/, skills/ (not skills/synced: org-pushed), agents/, commands/, output-styles/, plugins/*.json (which plugins, not their cache),
+               projects/*/memory/ (auto-memory per project)
+               --with-sessions: projects/*/*.jsonl and their per-session folders (transcripts, tool results)
+  mcp.json     the mcpServers sections of ~/.claude.json (global + per project), values of secret-looking
+               keys (token, secret, password, key, authorization) replaced by <redacted>. Reference only:
+               re-add them with `claude mcp add` on the new machine.
+  workbench/   ~/.config/workbench/ (or the folder of WORKBENCH_CONFIG), without token / secret / key files
+  extra/       BACKUP_EXTRA_PATHS (config, space separated, ~ and globs ok): local-only files that git doesn't
+               keep, e.g. notes or status files excluded from a repo. Stored by their path under your home folder.
+
+Never included: ~/.claude/.credentials.json (log in again: `claude` then /login), policy and remote-settings
+files (the org pushes them), caches, telemetry, shell snapshots, IDE locks, file-history.
+
+Before writing, every text file is scanned for things that look like credentials (private key blocks, AWS
+access keys, GitHub / Slack tokens, "password=..."); hits are listed per file (never the value) so you can decide.
+
+Project folders: Claude names ~/.claude/projects/<folder> after the project's full path (every character that is
+not a letter or digit becomes "-"), so the name differs between machines and OSes. Restore renames each folder
+for the new home folder (C:\\Users\\a\\code\\x -> /home/a/code/x); --map OLD=NEW handles projects that moved.
+
+Symlinks (e.g. skills linked from a git repo): the content is backed up; on restore they are SKIPPED by default
+(recreate them from the repo); --include-links restores them as plain files.
+
+Config (all optional): BACKUP_DIR (default ~/claude-backups), BACKUP_KEEP (default 14 newest per host;
+0 = keep all; only files named claude-backup-<host>-*.tar.gz[.enc] in that folder are ever removed),
+BACKUP_EXTRA_PATHS, BACKUP_PASSPHRASE_FILE (mode 600; a passphrase, never commit it).
+
+Put backups on storage your company allows for this data (e.g. company OneDrive / network share), not a
+personal repo or personal cloud: transcripts contain whatever was said and shown in the sessions.
+
+Changes anything? Writes the backup (and removes the oldest beyond BACKUP_KEEP). --restore only with --apply.
+Exit: 0 ok, 1 credential-like content found (backup still written), 2 error / usage.
+"""
+import argparse
+import datetime as dt
+import getpass
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+HOME = os.path.expanduser("~")
+CLAUDE = os.path.join(HOME, ".claude")
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+CLAUDE_TOP_FILES = ["CLAUDE.md", "settings.json", "keybindings.json"]
+CLAUDE_DIRS = ["hooks", "skills", "agents", "commands", "output-styles"]
+SKIP_NAMES = {".trash", "__pycache__", ".DS_Store", "node_modules", ".git"}
+SKIP_SUBDIRS = {"skills/synced"}  # skills the org pushes to you: re-synced by themselves
+WB_SKIP = re.compile(r"token|secret|credential|passphrase|\.pem$|\.key$|\.p12$|\.pfx$", re.I)
+SECRET_KEY = re.compile(r"token|secret|password|passwd|api[-_]?key|authorization|bearer|cookie", re.I)
+CRED_PATTERNS = [
+    ("private key block", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("AWS access key id", re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("AWS secret key assignment", re.compile(r"aws_secret_access_key\s*[=:]\s*\S{20,}", re.I)),
+    ("GitHub token", re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{40,}")),
+    ("Slack token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
+    ("password assignment", re.compile(r"(password|passwd|pwd)\s*[=:]\s*['\"]?[^\s'\"<>{}$]{6,}", re.I)),
+]
+
+
+# ---------------------------------------------------------------- config (optional)
+def cfgval(key, default=""):
+    try:
+        from _cfg import cfg
+        return cfg.get(key, default)
+    except SystemExit:  # no workbench config: defaults only
+        return default
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def workbench_dir():
+    p = os.environ.get("WORKBENCH_CONFIG")
+    return os.path.dirname(os.path.expanduser(p)) if p else os.path.join(HOME, ".config", "workbench")
+
+
+def encode_project(path):
+    return re.sub(r"[^a-zA-Z0-9]", "-", path)
+
+
+# ---------------------------------------------------------------- collect
+def walk(root):
+    for d, dirs, files in os.walk(root, followlinks=True):
+        dirs[:] = [x for x in dirs if x not in SKIP_NAMES]
+        for f in files:
+            if f not in SKIP_NAMES:
+                yield os.path.join(d, f)
+
+
+def is_link_inside(path, top):
+    """True if path or a parent below top is a symlink."""
+    p = path
+    while len(p) > len(top):
+        if os.path.islink(p):
+            return True
+        p = os.path.dirname(p)
+    return False
+
+
+def collect(with_sessions):
+    """-> list of (archive_name, source_path, was_link)."""
+    items = []
+    if os.path.isdir(CLAUDE):
+        for f in CLAUDE_TOP_FILES:
+            p = os.path.join(CLAUDE, f)
+            if os.path.isfile(p):
+                items.append((f"claude/{f}", p, os.path.islink(p)))
+        for f in os.listdir(CLAUDE):
+            p = os.path.join(CLAUDE, f)
+            if os.path.isfile(p) and f.endswith((".sh", ".py", ".ps1")):
+                items.append((f"claude/{f}", p, os.path.islink(p)))
+        for d in CLAUDE_DIRS:
+            top = os.path.join(CLAUDE, d)
+            if os.path.isdir(top):
+                for p in walk(top):
+                    if any(os.path.relpath(p, CLAUDE).replace(os.sep, "/").startswith(x + "/") for x in SKIP_SUBDIRS):
+                        continue
+                    items.append(("claude/" + os.path.relpath(p, CLAUDE).replace(os.sep, "/"), p, is_link_inside(p, CLAUDE)))
+        plug = os.path.join(CLAUDE, "plugins")
+        if os.path.isdir(plug):
+            for f in os.listdir(plug):
+                p = os.path.join(plug, f)
+                if os.path.isfile(p) and f.endswith(".json") and "cache" not in f:
+                    items.append((f"claude/plugins/{f}", p, False))
+        projects = os.path.join(CLAUDE, "projects")
+        if os.path.isdir(projects):
+            for proj in os.listdir(projects):
+                pd = os.path.join(projects, proj)
+                if not os.path.isdir(pd):
+                    continue
+                mem = os.path.join(pd, "memory")
+                if os.path.isdir(mem):
+                    for p in walk(mem):
+                        items.append(("claude/" + os.path.relpath(p, CLAUDE).replace(os.sep, "/"), p, False))
+                if with_sessions:
+                    for f in os.listdir(pd):
+                        p = os.path.join(pd, f)
+                        if f.endswith(".jsonl") and os.path.isfile(p):
+                            items.append((f"claude/projects/{proj}/{f}", p, False))
+                        elif os.path.isdir(p) and f != "memory" and re.fullmatch(r"[0-9a-f-]{36}", f):
+                            for q in walk(p):
+                                items.append(("claude/" + os.path.relpath(q, CLAUDE).replace(os.sep, "/"), q, False))
+    wb = workbench_dir()
+    never = {os.path.realpath(os.path.expanduser(cfgval(k, ""))) for k in ("BACKUP_PASSPHRASE_FILE", "GITHUB_TOKEN_FILE")
+             if cfgval(k, "")}
+    if os.path.isdir(wb):
+        for p in walk(wb):
+            rel = os.path.relpath(p, wb).replace(os.sep, "/")
+            if os.path.realpath(p) in never or "/" in rel:  # secret files by config; only the folder's top level
+                continue
+            if not WB_SKIP.search(os.path.basename(p)):
+                items.append((f"workbench/{rel}", p, False))
+    for pat in cfgval("BACKUP_EXTRA_PATHS", "").split():
+        for p in sorted(glob.glob(os.path.expanduser(pat))):
+            files = [p] if os.path.isfile(p) else list(walk(p)) if os.path.isdir(p) else []
+            for f in files:
+                rel = os.path.relpath(os.path.realpath(f), os.path.realpath(HOME))
+                if rel.startswith(".."):
+                    print(f"{C['warn']}skipped (not under your home folder): {f}{C['0']}")
+                    continue
+                items.append(("extra/" + rel.replace(os.sep, "/"), f, False))
+    seen, out = set(), []
+    for it in items:
+        if it[0] not in seen:
+            seen.add(it[0])
+            out.append(it)
+    return out
+
+
+def mcp_extract():
+    p = os.path.join(HOME, ".claude.json")
+    if not os.path.isfile(p):
+        return None, {}
+    try:
+        d = json.load(open(p, encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, {}
+
+    def red(o):
+        if isinstance(o, dict):
+            return {k: ("<redacted>" if SECRET_KEY.search(k) and isinstance(v, str) else red(v)) for k, v in o.items()}
+        if isinstance(o, list):
+            return [red(x) for x in o]
+        if isinstance(o, str) and re.search(r"(?i)bearer\s+\S{10,}", o):
+            return "<redacted>"
+        return o
+    out = {"mcpServers": red(d.get("mcpServers") or {}), "projects": {}}
+    for path, pr in (d.get("projects") or {}).items():
+        if isinstance(pr, dict) and pr.get("mcpServers"):
+            out["projects"][path] = {"mcpServers": red(pr["mcpServers"])}
+    project_paths = list((d.get("projects") or {}).keys())
+    return out, {encode_project(x): x for x in project_paths}
+
+
+def scan(path):
+    try:
+        if os.path.getsize(path) > 200 * 1024 * 1024:
+            return []
+        txt = open(path, encoding="utf-8", errors="ignore").read()
+    except OSError:
+        return []
+    return [(name, len(rx.findall(txt))) for name, rx in CRED_PATTERNS if rx.search(txt)]
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- encrypt
+def passphrase(confirm):
+    pf = cfgval("BACKUP_PASSPHRASE_FILE", "")
+    if pf and os.path.isfile(os.path.expanduser(pf)):
+        return open(os.path.expanduser(pf), encoding="utf-8").read().strip()
+    p1 = getpass.getpass("backup passphrase: ")
+    if confirm and getpass.getpass("again: ") != p1:
+        sys.exit("passphrases differ")
+    if not p1:
+        sys.exit("empty passphrase")
+    return p1
+
+
+def openssl(args, data, pw):
+    if not shutil.which("openssl"):
+        sys.exit("--encrypt needs openssl on PATH")
+    env = dict(os.environ, CLAUDE_BACKUP_PW=pw)
+    r = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-md", "sha256", *args,
+                        "-pass", "env:CLAUDE_BACKUP_PW"], input=data, capture_output=True, env=env)
+    if r.returncode:
+        sys.exit("openssl: " + r.stderr.decode(errors="replace").strip()[:200] + " (wrong passphrase?)")
+    return r.stdout
+
+
+def open_archive(path):
+    data = open(path, "rb").read()
+    if path.endswith(".enc"):
+        data = openssl(["-d"], data, passphrase(False))
+    return tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+
+
+# ---------------------------------------------------------------- backup
+def do_backup(a):
+    dest = os.path.expanduser(a.to or cfgval("BACKUP_DIR", "~/claude-backups"))
+    os.makedirs(dest, exist_ok=True)
+    host = re.sub(r"[^A-Za-z0-9-]", "-", socket.gethostname())[:40]
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = f"claude-backup-{host}-{stamp}.tar.gz"
+    items = collect(a.with_sessions)
+    mcp, proj_paths = mcp_extract()
+    manifest = {"created": dt.datetime.now(dt.timezone.utc).isoformat(), "host": socket.gethostname(),
+                "home": HOME, "os": os.name, "sep": os.sep, "with_sessions": a.with_sessions,
+                "project_paths": proj_paths, "files": []}
+    findings, total = [], 0
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for arc, src, was_link in items:
+            try:
+                st = os.stat(src)
+            except OSError:
+                continue
+            hits = scan(src)
+            if hits:
+                findings.append((arc, hits))
+            tar.add(src, arcname=arc, recursive=False)
+            manifest["files"].append({"name": arc, "size": st.st_size, "sha256": sha256(src), "link": was_link})
+            total += st.st_size
+        if mcp and (mcp["mcpServers"] or mcp["projects"]):
+            b = json.dumps(mcp, indent=1).encode()
+            ti = tarfile.TarInfo("mcp.json")
+            ti.size, ti.mtime = len(b), int(dt.datetime.now().timestamp())
+            tar.addfile(ti, io.BytesIO(b))
+        mb = json.dumps(manifest, indent=1).encode()
+        ti = tarfile.TarInfo("manifest.json")
+        ti.size, ti.mtime = len(mb), int(dt.datetime.now().timestamp())
+        tar.addfile(ti, io.BytesIO(mb))
+    data = buf.getvalue()
+    if a.encrypt:
+        data = openssl(["-salt"], data, passphrase(True))
+        name += ".enc"
+    out = os.path.join(dest, name)
+    with open(out, "wb") as f:
+        f.write(data)
+    try:
+        os.chmod(out, 0o600)
+    except OSError:
+        pass
+
+    groups = {}
+    for f in manifest["files"]:
+        g = f["name"].split("/")[0] + ("/" + f["name"].split("/")[1] if f["name"].startswith("claude/") else "")
+        g = "claude/projects (memory)" if "/memory/" in f["name"] else "claude/projects (sessions)" if f["name"].startswith("claude/projects/") else g
+        groups.setdefault(g, [0, 0])
+        groups[g][0] += 1
+        groups[g][1] += f["size"]
+    print(f"{C['ok']}✓ {out}{C['0']}  {len(data) / 1e6:.1f} MB ({total / 1e6:.1f} MB before compression), {len(manifest['files'])} files")
+    for g, (n, s) in sorted(groups.items()):
+        print(f"    {g:<32} {n:>5} files {s / 1e6:>8.2f} MB")
+    if mcp and (mcp["mcpServers"] or mcp["projects"]):
+        print(f"    {'mcp.json':<32} MCP server definitions (secret-looking values redacted)")
+    links = sum(1 for f in manifest["files"] if f["link"])
+    if links:
+        print(f"    {C['dim']}{links} file(s) came through symlinks (restored only with --include-links){C['0']}")
+    if findings:
+        print(f"\n{C['warn']}! credential-like content (values not shown) — check these before keeping or sharing the backup:{C['0']}")
+        for arc, hits in findings[:40]:
+            print(f"    {arc}: " + ", ".join(f"{n} x{c}" for n, c in hits))
+        if len(findings) > 40:
+            print(f"    … {len(findings) - 40} more file(s)")
+    prune(dest, host)
+    if not a.encrypt and a.with_sessions:
+        print(f"{C['dim']}  sessions included and not encrypted: keep this file on company-approved storage only{C['0']}")
+    return 1 if findings else 0
+
+
+def prune(dest, host):
+    keep = int(cfgval("BACKUP_KEEP", "14") or 0)
+    if keep <= 0:
+        return
+    mine = sorted(f for f in os.listdir(dest)
+                  if re.fullmatch(rf"claude-backup-{re.escape(host)}-\d{{8}}-\d{{6}}\.tar\.gz(\.enc)?", f))
+    for f in mine[:-keep]:
+        os.remove(os.path.join(dest, f))
+        print(f"{C['dim']}  removed old backup {f} (BACKUP_KEEP={keep}){C['0']}")
+
+
+# ---------------------------------------------------------------- list / show
+def do_list(a):
+    dest = os.path.expanduser(a.to or cfgval("BACKUP_DIR", "~/claude-backups"))
+    if not os.path.isdir(dest):
+        print(f"no folder {dest}")
+        return 0
+    fs = sorted(f for f in os.listdir(dest) if f.startswith("claude-backup-"))
+    for f in fs:
+        st = os.stat(os.path.join(dest, f))
+        print(f"{f:<64} {st.st_size / 1e6:>8.1f} MB")
+    print(f"{C['dim']}{len(fs)} backup(s) in {dest}{C['0']}")
+    return 0
+
+
+def read_manifest(tar):
+    return json.load(tar.extractfile("manifest.json"))
+
+
+def do_show(a):
+    with open_archive(a.show) as tar:
+        m = read_manifest(tar)
+        names = tar.getnames()
+    print(f"{C['b']}{os.path.basename(a.show)}{C['0']}  from {m['host']} ({'Windows' if m['os'] == 'nt' else 'Unix'}), "
+          f"{m['created'][:19]} UTC, sessions {'yes' if m['with_sessions'] else 'no'}")
+    for f in m["files"]:
+        print(f"  {f['size']:>10}  {f['name']}{'  (symlink)' if f['link'] else ''}")
+    if "mcp.json" in names:
+        print("  mcp.json (MCP server definitions, redacted)")
+    return 0
+
+
+# ---------------------------------------------------------------- restore
+def target_for(arc, m, maps):
+    """archive name -> absolute path on this machine, or None (skip)."""
+    if arc.startswith("claude/projects/"):
+        parts = arc.split("/")
+        old = parts[2]
+        newname = old
+        orig = m.get("project_paths", {}).get(old)
+        if orig:
+            newpath = None
+            for o, n in maps:
+                if orig.lower().startswith(o.lower()):
+                    newpath = n + orig[len(o):]
+                    break
+            if newpath is None:
+                oh = m["home"]
+                if orig.lower().startswith(oh.lower()):
+                    rest = orig[len(oh):].replace("\\", "/").lstrip("/")
+                    newpath = os.path.join(HOME, *rest.split("/")) if rest else HOME
+            if newpath:
+                newname = encode_project(newpath.replace("/", os.sep) if os.name == "nt" else newpath.replace("\\", "/"))
+        return os.path.join(CLAUDE, "projects", newname, *parts[3:])
+    if arc.startswith("claude/"):
+        return os.path.join(CLAUDE, *arc.split("/")[1:])
+    if arc.startswith("workbench/"):
+        return os.path.join(workbench_dir(), *arc.split("/")[1:])
+    if arc.startswith("extra/"):
+        return os.path.join(HOME, *arc.split("/")[1:])
+    return None
+
+
+def do_restore(a):
+    maps = []
+    for mp in a.map:
+        o, _, n = mp.partition("=")
+        if not n:
+            sys.exit(f"--map {mp}: use OLD=NEW")
+        maps.append((o, os.path.expanduser(n)))
+    with open_archive(a.restore) as tar:
+        m = read_manifest(tar)
+        files = {f["name"]: f for f in m["files"]}
+        plan = []
+        for arc, f in files.items():
+            if f["link"] and not a.include_links:
+                plan.append((arc, None, "skip (was a symlink — recreate from its repo, or --include-links)"))
+                continue
+            dst = target_for(arc, m, maps)
+            if not dst:
+                plan.append((arc, None, "skip (unknown area)"))
+                continue
+            if os.path.exists(dst):
+                same = os.path.isfile(dst) and sha256(dst) == f["sha256"]
+                plan.append((arc, dst, "same" if same else "overwrite"))
+            else:
+                plan.append((arc, dst, "new"))
+        cnt = {}
+        for _, _, act in plan:
+            k = act.split(" ")[0]
+            cnt[k] = cnt.get(k, 0) + 1
+        print(f"{C['b']}restore {os.path.basename(a.restore)}{C['0']}  from {m['host']} → this machine ({HOME})")
+        for arc, dst, act in plan:
+            if act == "same" and not a.verbose:
+                continue
+            col = C["warn"] if act == "overwrite" else C["dim"] if act.startswith("skip") or act == "same" else C["ok"]
+            print(f"  {col}{act:<9}{C['0']} {dst or arc}")
+        print(f"{C['dim']}  " + ", ".join(f"{v} {k}" for k, v in sorted(cnt.items())) + f"{C['0']}")
+        if not a.apply:
+            print(f"\n{C['b']}dry run{C['0']} — nothing written. Add --apply to restore "
+                  f"(overwritten files are saved to ~/.claude-restore-<time>/ first).")
+            if "mcp.json" in tar.getnames():
+                print("  MCP servers: see mcp.json in the backup (claude-backup --show), re-add with `claude mcp add`.")
+            return 0
+        undo = os.path.join(HOME, f".claude-restore-{dt.datetime.now():%Y%m%d-%H%M%S}")
+        n = 0
+        for arc, dst, act in plan:
+            if not dst or act in ("same",) or act.startswith("skip"):
+                continue
+            if act == "overwrite":
+                keep = os.path.join(undo, os.path.relpath(dst, HOME))
+                os.makedirs(os.path.dirname(keep), exist_ok=True)
+                shutil.copy2(dst, keep)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            src = tar.extractfile(arc)
+            with open(dst, "wb") as out:
+                shutil.copyfileobj(src, out)
+            n += 1
+        print(f"{C['ok']}✓ restored {n} file(s){C['0']}" + (f"; previous versions in {undo}" if os.path.isdir(undo) else ""))
+        print("  next: log in to Claude Code again (/login), check `claude mcp list`, recreate skill symlinks from the repo.")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--to", help="backup folder (default BACKUP_DIR or ~/claude-backups)")
+    ap.add_argument("--with-sessions", action="store_true", help="include conversation transcripts")
+    ap.add_argument("--encrypt", action="store_true", help="encrypt with openssl AES-256 (passphrase)")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--show", metavar="FILE")
+    ap.add_argument("--restore", metavar="FILE")
+    ap.add_argument("--apply", action="store_true", help="with --restore: actually write the files")
+    ap.add_argument("--map", action="append", default=[], metavar="OLD=NEW", help="project path prefix moved")
+    ap.add_argument("--include-links", action="store_true", help="restore files that were symlinks as plain files")
+    ap.add_argument("-v", "--verbose", action="store_true", help="restore: also list unchanged files")
+    a = ap.parse_args()
+    if a.list:
+        return do_list(a)
+    if a.show:
+        return do_show(a)
+    if a.restore:
+        return do_restore(a)
+    if a.apply or a.map or a.include_links:
+        ap.error("--apply / --map / --include-links go with --restore")
+    return do_backup(a)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+ 

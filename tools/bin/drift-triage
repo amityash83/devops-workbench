@@ -1,0 +1,305 @@
+#!/usr/bin/python3 -I
+"""drift-triage: sort Terraform drift into "expected" and "needs a look". Read-only.
+
+  drift-triage --from-issue                         # stacks listed in the open drift issue (gh CLI)
+  drift-triage --envs preprod,prod foundation/rds/app-rds
+  drift-triage <stack-dir> [<stack-dir> ...]
+  drift-triage --from-issue --only prod             # one environment from the issue
+  drift-triage ... --json                           # machine-readable (for an agent / a report)
+
+For every stack: a fresh plan (-lock=false, saved to a temp folder outside the repo and deleted right after
+reading it; terraform's working data goes to TF_CACHE_DIR, default ~/.cache/workbench/tf, not into the
+stack folder), then every resource change is classified:
+
+  tags-only   only tags / tags_all differ                     -> expected: a merged tag change not applied yet
+  known       matches a rule in KNOWN_DRIFT_FILE (config)     -> expected, with the reason from the file
+  replace     destroy, or destroy-and-create                  -> needs a look
+  other       anything else (changed attribute NAMES shown)   -> needs a look
+
+and the stack gets a hint from two timestamps:
+  code newer than state  last commit on the stack folder (git, upstream branch) is after the state file was last
+                         written (S3 LastModified)  -> "merged but not applied: apply main"
+  state newer than code  -> "changed outside Terraform (console/CLI), or applied from a branch: find who, then
+                         a PR that matches live or re-apply main"
+
+Values are never printed: plans can hold secrets, so only addresses, actions and attribute names are shown.
+
+Known-drift file (KNOWN_DRIFT_FILE, default ~/.config/workbench/known-drift.txt), one rule per line:
+  <env|*>  <stack-glob>  <address-glob>  <reason ...>
+  preprod  foundation/alb/public-alb  aws_vpc_security_group_ingress_rule.*  inbound closed by hand until reopen decision
+  *        *  *.aws_ecs_service.this  desired_count scaled by hand
+<stack-glob> is relative to the env's LIVE_DIR. Lines starting with # are ignored.
+
+Drift issue (--from-issue): the open issue whose title starts with DRIFT_ISSUE_TITLE (default "Terraform drift")
+in the repo at IAC_REPO. Stack paths are the `backticked` table cells; each is matched to the LIVE_DIR folder it
+ends in. Needs the gh CLI logged in.
+
+Exit: 0 no drift, 1 only expected drift, 2 something needs a look or a plan failed.
+"""
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import fnmatch
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+from _tf import env_of, first_error, live_tag, needs_image, run, tf_env, tf_init  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+TAG_ATTRS = {"tags", "tags_all"}
+
+
+# ---------------------------------------------------------------- inputs
+def known_rules():
+    path = os.path.expanduser(cfg.get("KNOWN_DRIFT_FILE", "~/.config/workbench/known-drift.txt"))
+    rules = []
+    if os.path.isfile(path):
+        for n, line in enumerate(open(path, encoding="utf-8"), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 3)
+            if len(parts) < 4:
+                print(f"{C['warn']}known-drift line {n}: needs <env> <stack-glob> <address-glob> <reason>{C['0']}", file=sys.stderr)
+                continue
+            rules.append(parts)
+    return rules, path
+
+
+def resolve_cell(cell):
+    """'non-prod/Env-A/foundation/x/y' -> (env, 'foundation/x/y'): the longest leading part of the cell that the
+    env's LIVE_DIR ends with, the rest being an existing folder in it. A cell that is already relative to a
+    LIVE_DIR is ambiguous across envs, so it needs at least one leading part."""
+    parts = cell.strip("/").split("/")
+    best = None
+    for e in cfg.envs:
+        live = cfg.live_dir(e).replace(os.sep, "/").rstrip("/")
+        for i in range(len(parts) - 1, 0, -1):
+            if (live + "/").endswith("/" + "/".join(parts[:i]) + "/"):
+                rel = "/".join(parts[i:])
+                if os.path.isdir(os.path.join(cfg.live_dir(e), rel)) and (best is None or i > best[0]):
+                    best = (i, e, rel)
+                break
+    return (best[1], best[2]) if best else None
+
+
+def stacks_from_issue(only):
+    title = cfg.get("DRIFT_ISSUE_TITLE", "Terraform drift")
+    if not shutil.which("gh"):
+        sys.exit("--from-issue needs the gh CLI (gh auth login)")
+    r = subprocess.run(["gh", "issue", "list", "--state", "open", "--search", f"{title} in:title", "--json", "number,title,body",
+                        "--limit", "20"], cwd=cfg.repo, capture_output=True, text=True, encoding="utf-8")
+    if r.returncode:
+        sys.exit(f"gh: {r.stderr.strip()[:300]}")
+    issues = [i for i in json.loads(r.stdout or "[]") if i["title"].lower().startswith(title.lower())]
+    if not issues:
+        print(f"{C['ok']}no open issue starting with '{title}'{C['0']}")
+        sys.exit(0)
+    iss = issues[0]
+    print(f"{C['dim']}issue #{iss['number']}: {iss['title']}{C['0']}")
+    jobs = []
+    for cell in re.findall(r"^\|\s*`([^`]+)`\s*\|", iss["body"], re.M):
+        hit = resolve_cell(cell)
+        if hit:
+            jobs.append(hit)
+        else:
+            print(f"{C['warn']}issue row not found under any LIVE_DIR: {cell}{C['0']}", file=sys.stderr)
+    if only:
+        keep = set(only.split(","))
+        jobs = [j for j in jobs if j[0] in keep]
+    return [(f"{e}:{rel}", e, os.path.join(cfg.live_dir(e), rel)) for e, rel in jobs]
+
+
+# ---------------------------------------------------------------- timestamps
+def state_time(d, penv):
+    """LastModified of the stack's S3 state object (backend "s3" in *.tf), or None."""
+    txt = "".join(open(os.path.join(d, f), encoding="utf-8").read() for f in os.listdir(d) if f.endswith(".tf"))
+    m = re.search(r'backend\s+"s3"\s*\{(.*?)\n\s*\}', txt, re.S)
+    if not m:
+        return None
+    b = dict(re.findall(r'^\s*(bucket|key|region)\s*=\s*"([^"]+)"', m[1], re.M))
+    if "bucket" not in b or "key" not in b:
+        return None
+    try:
+        import boto3
+        s3 = boto3.Session(profile_name=penv["AWS_PROFILE"], region_name=b.get("region", cfg.region)).client("s3")
+        return s3.head_object(Bucket=b["bucket"], Key=b["key"])["LastModified"]
+    except Exception:  # noqa: BLE001  (no access / no object: just no hint)
+        return None
+
+
+def code_time(d):
+    """Date of the last commit touching the folder on the upstream main branch (falls back to HEAD)."""
+    for ref in ("origin/main", "origin/master", "HEAD"):
+        r = subprocess.run(["git", "log", "-1", "--format=%cI|%h %s", ref, "--", "."], cwd=d, capture_output=True,
+                           text=True, encoding="utf-8")
+        if r.returncode == 0 and r.stdout.strip():
+            t, _, subj = r.stdout.strip().partition("|")
+            return dt.datetime.fromisoformat(t), subj, ref
+    return None, "", ""
+
+
+# ---------------------------------------------------------------- classify
+def changed_attrs(ch):
+    b, a, unk = ch.get("before") or {}, ch.get("after") or {}, ch.get("after_unknown") or {}
+    if not isinstance(b, dict) or not isinstance(a, dict):
+        return ["(value)"]
+    keys = set(b) | set(a) | (set(unk) if isinstance(unk, dict) else set())
+    return sorted(k for k in keys if b.get(k) != a.get(k) or (isinstance(unk, dict) and unk.get(k) not in (None, False, {}, [])))
+
+
+def classify(env, rel, rc, rules):
+    acts = rc["change"]["actions"]
+    addr = rc["address"]
+    if acts in (["no-op"], ["read"]):
+        return None
+    for r_env, r_stack, r_addr, reason in rules:
+        if (r_env in ("*", env)) and fnmatch.fnmatch(rel, r_stack) and fnmatch.fnmatch(addr, r_addr):
+            return {"address": addr, "actions": acts, "kind": "known", "why": reason}
+    if "delete" in acts:
+        return {"address": addr, "actions": acts, "kind": "replace", "why": "destroy" if acts == ["delete"] else "replace"}
+    if acts == ["create"]:
+        return {"address": addr, "actions": acts, "kind": "other", "why": "missing in AWS (create)"}
+    attrs = changed_attrs(rc["change"])
+    if attrs and set(attrs) <= TAG_ATTRS:
+        return {"address": addr, "actions": acts, "kind": "tags-only", "why": "tags"}
+    return {"address": addr, "actions": acts, "kind": "other", "why": "changed: " + ", ".join(attrs[:8]) + (" …" if len(attrs) > 8 else "")}
+
+
+def triage(label, env, d, rules):
+    res = {"stack": label, "env": env, "status": "error", "changes": [], "hint": "", "error": ""}
+    if not os.path.isdir(d):
+        res["error"] = f"no such folder: {d}"
+        return res
+    penv = tf_env(env, data_dir_for=d)
+    vars_ = []
+    if needs_image(d):
+        tag, info = live_tag(env, d)
+        if not tag:
+            res["error"] = f"image_number: {info}"
+            return res
+        vars_.append(f"image_number={tag}")
+    r = tf_init(d, penv)
+    if r.returncode:
+        res["error"] = "init failed: " + first_error(r.stdout + r.stderr, penv["AWS_PROFILE"])
+        return res
+    tmp = tempfile.mkdtemp(prefix="drift-triage-")
+    try:
+        pf = os.path.join(tmp, "plan.bin")
+        r = run(["terraform", "plan", "-input=false", "-no-color", "-lock=false", "-detailed-exitcode", f"-out={pf}"]
+                + [f"-var={v}" for v in vars_], d, penv)
+        if r.returncode == 0:
+            res["status"] = "clean"
+            return res
+        if r.returncode != 2:
+            res["error"] = first_error(r.stdout + r.stderr, penv["AWS_PROFILE"])
+            return res
+        s = run(["terraform", "show", "-json", pf], d, penv)
+        if s.returncode:
+            res["error"] = "show failed: " + first_error(s.stdout + s.stderr)
+            return res
+        plan = json.loads(s.stdout)
+        del s
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)  # plans can hold secrets
+    rel = os.path.relpath(os.path.realpath(d), os.path.realpath(cfg.live_dir(env))).replace(os.sep, "/")
+    res["changes"] = [c for c in (classify(env, rel, rc, rules) for rc in plan.get("resource_changes", [])) if c]
+    outs = [k for k, v in (plan.get("output_changes") or {}).items() if v.get("actions") not in (["no-op"],)]
+    if not res["changes"]:
+        res["status"] = "outputs-only"
+        res["hint"] = f"only outputs change ({', '.join(outs[:5])}): apply main to refresh them"
+        return res
+    kinds = {c["kind"] for c in res["changes"]}
+    res["status"] = "expected" if kinds <= {"tags-only", "known"} else "look"
+    st = state_time(d, penv)
+    ct, subj, ref = code_time(d)
+    if st and ct:
+        if ct > st:
+            res["hint"] = f"code newer than state ({ref} {ct:%d %b} '{subj[:60]}' > state {st:%d %b}): merged but not applied — apply main"
+        else:
+            res["hint"] = f"state newer than code (state {st:%d %b} > last commit {ct:%d %b}): changed outside Terraform or applied from a branch"
+    elif kinds == {"tags-only"}:
+        res["hint"] = "tag change not applied yet — apply main"
+    return res
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stacks", nargs="*")
+    ap.add_argument("--envs", help="comma list or 'all'; stack paths are then relative to each env's LIVE_DIR")
+    ap.add_argument("--from-issue", action="store_true", help="take the stacks from the open drift issue")
+    ap.add_argument("--only", help="with --from-issue: comma list of envs to keep")
+    ap.add_argument("--json", action="store_true", help="print JSON instead of text")
+    ap.add_argument("-j", "--jobs", type=int, default=4)
+    a = ap.parse_args()
+
+    if a.from_issue:
+        jobs = stacks_from_issue(a.only)
+    elif a.stacks:
+        jobs = []
+        if a.envs:
+            envs = list(cfg.envs) if a.envs == "all" else [cfg.check_env(e.strip()) for e in a.envs.split(",") if e.strip()]
+            jobs = [(f"{e}:{s.strip('/')}", e, os.path.join(cfg.live_dir(e), s)) for s in a.stacks for e in envs]
+        else:
+            for s in a.stacks:
+                d = os.path.abspath(s)
+                e = env_of(d)
+                if not e:
+                    sys.exit(f"{s}: not under any LIVE_DIR in the config; use --envs or a path inside one")
+                jobs.append((f"{e}:{os.path.relpath(os.path.realpath(d), os.path.realpath(cfg.live_dir(e)))}", e, d))
+    else:
+        ap.error("give stacks, or --from-issue")
+    if not jobs:
+        print("no stacks to check")
+        return 0
+    rules, rules_path = known_rules()
+
+    results = {}
+    with cf.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
+        futs = {ex.submit(triage, *j, rules): j[0] for j in jobs}
+        for f in cf.as_completed(futs):
+            results[futs[f]] = f.result()
+    ordered = [results[j[0]] for j in jobs]
+
+    if a.json:
+        print(json.dumps(ordered, indent=1, default=str))
+    else:
+        mark = {"clean": C["ok"] + "✓", "expected": C["ok"] + "≈", "outputs-only": C["ok"] + "≈",
+                "look": C["bad"] + "!", "error": C["bad"] + "✗"}
+        kc = {"tags-only": C["dim"], "known": C["dim"], "replace": C["bad"], "other": C["warn"]}
+        for r in ordered:
+            n = len(r["changes"])
+            head = {"clean": "No changes", "expected": f"{n} change(s), all expected", "outputs-only": "outputs only",
+                    "look": f"{n} change(s), needs a look", "error": r["error"]}[r["status"]]
+            print(f"{mark[r['status']]} {r['stack']}{C['0']}  {head}")
+            for c in r["changes"]:
+                print(f"    {kc[c['kind']]}{c['kind']:<9} {'/'.join(c['actions']):<14} {c['address']}  — {c['why']}{C['0']}")
+            if r["hint"]:
+                print(f"    {C['b']}→ {r['hint']}{C['0']}")
+        cnt = {k: sum(1 for r in ordered if r["status"] == k) for k in mark}
+        print(f"\n{C['dim']}{cnt['clean']} clean, {cnt['expected'] + cnt['outputs-only']} expected, {cnt['look']} need a look, "
+              f"{cnt['error']} failed · known-drift rules: {len(rules)} ({rules_path}) · no values printed{C['0']}")
+    st = [r["status"] for r in ordered]
+    return 2 if ("look" in st or "error" in st) else 1 if ("expected" in st or "outputs-only" in st) else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+ 

@@ -1,0 +1,337 @@
+#!/usr/bin/python3 -I
+"""run-job: run a scheduled ECS job once, with the same settings as its schedule, and summarise the run.
+
+  run-job <env> <name>                 # read-only: what the schedule runs + a summary of the LAST run
+  run-job <env> <name> --run           # start one task now, wait for it, summarise its log
+  run-job <env> <name> --run --no-wait # start it and print the task id only
+  run-job <env> <name> --task <id>     # summarise a given task (running or stopped)
+  run-job <env> <name> ... --full      # print the raw log lines instead of the summary
+  run-job <env> --list                 # scheduled ECS jobs (EventBridge rules with an ECS target) in that env
+
+<name> matches an EventBridge rule (exact name, else a unique substring) on the default bus whose target is
+an ECS task. The task is started with that target's settings: cluster, task definition, launch type or
+capacity providers, network configuration, placement, platform version, tags and input overrides.
+The task's startedBy is "run-job:<your user name>".
+
+Summary (default): the log is reduced to what is safe to show on screen. For JSON log lines: level, "event",
+numbers, booleans, and "error"/"message" text cut to 300 characters; other fields (paths, file and object names,
+IDs) are dropped. Plain-text lines: only ERROR / WARNING / Traceback lines, cut, plus a count of the rest. Use
+--full only when you need the raw lines, and keep that output in your terminal (it may contain personal data).
+
+Changes anything? Only with --run (starts one task). Without it: read-only.
+Exit: 0 the task exited 0 (or nothing to report), 2 it failed / exit code != 0 / not found, 1 wait timed out.
+"""
+import argparse
+import datetime as dt
+import getpass
+import json
+import os
+import re
+import sys
+import time
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+KEEP_TEXT = {"event", "level", "error", "message", "msg", "reason", "status", "result"}
+LEVEL_RX = re.compile(r"\b(ERROR|CRITICAL|FATAL|WARNING|WARN|Traceback|Exception)\b")
+
+
+def tlocal(t):
+    return t.astimezone(cfg.tz).strftime("%d %b %H:%M:%S ") + cfg.tzlabel if t else "-"
+
+
+# ---------------------------------------------------------------- find the job
+def ecs_rules(ev):
+    out = []
+    for page in ev.get_paginator("list_rules").paginate():
+        for r in page["Rules"]:
+            if not r.get("ScheduleExpression") and not r.get("EventPattern"):
+                continue
+            tg = [t for t in ev.list_targets_by_rule(Rule=r["Name"])["Targets"] if t.get("EcsParameters")]
+            if tg:
+                out.append((r, tg[0]))
+    return out
+
+
+def pick(rules, name):
+    exact = [x for x in rules if x[0]["Name"] == name]
+    if exact:
+        return exact[0]
+    sub = [x for x in rules if name.lower() in x[0]["Name"].lower()]
+    if len(sub) == 1:
+        return sub[0]
+    if not sub:
+        sys.exit(f"no scheduled ECS job matching '{name}' (run-job <env> --list)")
+    sys.exit(f"'{name}' matches several jobs: {', '.join(x[0]['Name'] for x in sub)}")
+
+
+def run_params(target, user):
+    p = target["EcsParameters"]
+    kw = {"cluster": target["Arn"], "taskDefinition": p["TaskDefinitionArn"], "count": 1,
+          "startedBy": f"run-job:{user}"[:36]}
+    if p.get("CapacityProviderStrategy"):
+        kw["capacityProviderStrategy"] = [{k[0].lower() + k[1:]: v for k, v in s.items()} for s in p["CapacityProviderStrategy"]]
+    elif p.get("LaunchType"):
+        kw["launchType"] = p["LaunchType"]
+    nc = p.get("NetworkConfiguration", {}).get("awsvpcConfiguration")
+    if nc:
+        kw["networkConfiguration"] = {"awsvpcConfiguration": {
+            "subnets": nc.get("Subnets", []), "securityGroups": nc.get("SecurityGroups", []),
+            "assignPublicIp": nc.get("AssignPublicIp", "DISABLED")}}
+    if p.get("PlacementConstraints"):
+        kw["placementConstraints"] = [{k[0].lower() + k[1:]: v for k, v in c.items()} for c in p["PlacementConstraints"]]
+    if p.get("PlacementStrategy"):
+        kw["placementStrategy"] = [{k[0].lower() + k[1:]: v for k, v in c.items()} for c in p["PlacementStrategy"]]
+    for src, dst in (("PlatformVersion", "platformVersion"), ("Group", "group"), ("PropagateTags", "propagateTags"),
+                     ("EnableECSManagedTags", "enableECSManagedTags"), ("EnableExecuteCommand", "enableExecuteCommand")):
+        if p.get(src) is not None:
+            kw[dst] = p[src]
+    if p.get("Tags"):
+        kw["tags"] = [{"key": t["Key"], "value": t["Value"]} for t in p["Tags"]]
+    if target.get("Input"):
+        try:
+            inp = json.loads(target["Input"])
+            if "containerOverrides" in inp or "taskRoleArn" in inp:
+                kw["overrides"] = inp
+        except json.JSONDecodeError:
+            pass
+    return kw
+
+
+# ---------------------------------------------------------------- logs
+def log_target(ecs, td_arn):
+    td = ecs.describe_task_definition(taskDefinition=td_arn)["taskDefinition"]
+    for c in td["containerDefinitions"]:
+        lc = c.get("logConfiguration") or {}
+        if lc.get("logDriver") == "awslogs" and (c.get("essential", True)):
+            o = lc.get("options", {})
+            return c["name"], o.get("awslogs-group"), o.get("awslogs-stream-prefix"), td
+    return None, None, None, td
+
+
+def log_lines(logs, group, stream):
+    lines, token = [], None
+    while True:
+        kw = {"logGroupName": group, "logStreamName": stream, "startFromHead": True}
+        if token:
+            kw["nextToken"] = token
+        r = logs.get_log_events(**kw)
+        lines += [e["message"] for e in r["events"]]
+        if r.get("nextForwardToken") == token or not r["events"]:
+            return lines
+        token = r["nextForwardToken"]
+
+
+def summarise(lines):
+    shown, other = [], 0
+    for line in lines:
+        j = None
+        m = re.search(r"\{.*\}\s*$", line)
+        if m:
+            try:
+                j = json.loads(m[0])
+            except json.JSONDecodeError:
+                j = None
+        if isinstance(j, dict):
+            lvl = (LEVEL_RX.search(line[:m.start()]) or [None])[0] or j.get("level", "")
+            keep = {}
+            for k, v in j.items():
+                if isinstance(v, bool) or isinstance(v, (int, float)):
+                    keep[k] = v
+                elif k.lower() in KEEP_TEXT and isinstance(v, str):
+                    keep[k] = v[:300]
+            shown.append(((lvl or "INFO").upper(), keep))
+        elif LEVEL_RX.search(line):
+            shown.append(("TEXT", {"line": line.strip()[:300]}))
+        else:
+            other += 1
+    return shown, other
+
+
+def report(ecs, logs, cluster, task, full):
+    """Print one task's result + log. -> exit code."""
+    t = ecs.describe_tasks(cluster=cluster, tasks=[task])["tasks"]
+    if not t:
+        print(f"{C['bad']}task {task} not found (stopped tasks are kept about an hour){C['0']}")
+        return 2
+    t = t[0]
+    tid = t["taskArn"].rsplit("/", 1)[-1]
+    cname, group, prefix, _ = log_target(ecs, t["taskDefinitionArn"])
+    cont = next((c for c in t["containers"] if c["name"] == cname), t["containers"][0])
+    code = cont.get("exitCode")
+    status = t["lastStatus"]
+    col = C["ok"] if code == 0 else C["bad"] if status == "STOPPED" else C["warn"]
+    print(f"{C['b']}task {tid}{C['0']}  {col}{status}, exit {code}{C['0']}  "
+          f"{C['dim']}started {tlocal(t.get('startedAt'))}, stopped {tlocal(t.get('stoppedAt'))}, "
+          f"{t['taskDefinitionArn'].rsplit('/', 1)[-1]}{C['0']}")
+    if t.get("stoppedReason") and code != 0:
+        print(f"  {C['bad']}{t['stoppedReason'][:300]}{C['0']}")
+    if cont.get("reason"):
+        print(f"  {C['bad']}{cont['reason'][:300]}{C['0']}")
+    if not group:
+        print(f"  {C['dim']}no awslogs log configuration on the container{C['0']}")
+    else:
+        stream = f"{prefix}/{cname}/{tid}" if prefix else None
+        try:
+            lines = log_lines(logs, group, stream) if stream else []
+        except ClientError as e:
+            lines = []
+            print(f"  {C['dim']}log {group}/{stream}: {e.response['Error']['Code']}{C['0']}")
+        print(f"  {C['dim']}log {group} · {stream} · {len(lines)} line(s){C['0']}")
+        if full:
+            for l in lines:
+                print("  " + l.rstrip())
+        else:
+            shown, other = summarise(lines)
+            for lvl, d in shown:
+                c = C["bad"] if lvl in ("ERROR", "CRITICAL", "FATAL", "TEXT") else C["warn"] if lvl.startswith("WARN") else ""
+                print(f"  {c}{lvl:<7} {json.dumps(d, ensure_ascii=False)}{C['0']}")
+            if other:
+                print(f"  {C['dim']}{other} other plain-text line(s) not shown (--full shows them){C['0']}")
+    if status != "STOPPED":
+        return 1
+    return 0 if code == 0 else 2
+
+
+def last_task(ecs, cluster, family):
+    """Most recent task of this family (stopped ones are kept ~1 hour by ECS)."""
+    arns = []
+    for st in ("RUNNING", "STOPPED"):
+        arns += ecs.list_tasks(cluster=cluster, family=family, desiredStatus=st).get("taskArns", [])
+    if not arns:
+        return None
+    ts = ecs.describe_tasks(cluster=cluster, tasks=arns[:100])["tasks"]
+    ts.sort(key=lambda t: t.get("createdAt") or dt.datetime.min.replace(tzinfo=dt.timezone.utc), reverse=True)
+    return ts[0]["taskArn"] if ts else None
+
+
+def last_from_logs(logs, group, prefix, cname):
+    """When ECS no longer has the task: newest log stream of the container -> task id."""
+    try:
+        s = logs.describe_log_streams(logGroupName=group, orderBy="LastEventTime", descending=True, limit=5)["logStreams"]
+    except ClientError:
+        return None
+    for x in s:
+        if prefix and x["logStreamName"].startswith(f"{prefix}/{cname}/"):
+            return x
+    return None
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("env")
+    ap.add_argument("name", nargs="?")
+    ap.add_argument("--list", action="store_true", help="list scheduled ECS jobs in the env")
+    ap.add_argument("--run", action="store_true", help="start one task now (the only option that changes anything)")
+    ap.add_argument("--no-wait", action="store_true", help="with --run: don't wait for the task to stop")
+    ap.add_argument("--task", help="summarise this task id instead of the last one")
+    ap.add_argument("--timeout", type=int, default=30, help="minutes to wait (default 30)")
+    ap.add_argument("--full", action="store_true", help="raw log lines instead of the summary")
+    a = ap.parse_args()
+
+    env = cfg.check_env(a.env)
+    sess = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region)
+    bc = Config(retries={"max_attempts": 8, "mode": "adaptive"})
+    ev, ecs, logs = sess.client("events", config=bc), sess.client("ecs", config=bc), sess.client("logs", config=bc)
+
+    rules = ecs_rules(ev)
+    if a.list or not a.name:
+        if not rules:
+            print("no EventBridge rules with an ECS target")
+        for r, t in rules:
+            p = t["EcsParameters"]
+            print(f"{r['Name']:<45} {r.get('State', ''):<9} {r.get('ScheduleExpression') or 'event pattern':<22} "
+                  f"{p['TaskDefinitionArn'].rsplit('/', 1)[-1]}")
+        return 0
+
+    rule, target = pick(rules, a.name)
+    p = target["EcsParameters"]
+    cluster = target["Arn"]
+    cname, group, prefix, td = log_target(ecs, p["TaskDefinitionArn"])
+    img = next((c["image"] for c in td["containerDefinitions"] if c["name"] == cname), td["containerDefinitions"][0]["image"])
+    print(f"{C['b']}{rule['Name']}{C['0']}  {rule.get('State')}  {rule.get('ScheduleExpression') or 'event pattern'}")
+    print(f"  {C['dim']}cluster {cluster.rsplit('/', 1)[-1]} · {p['TaskDefinitionArn'].rsplit('/', 1)[-1]} · "
+          f"image tag {img.rsplit(':', 1)[-1]} · {p.get('LaunchType') or 'capacity providers'}{C['0']}")
+    if rule.get("State") != "ENABLED":
+        print(f"  {C['warn']}the schedule is {rule.get('State')}: it doesn't run by itself{C['0']}")
+
+    if a.task:
+        return report(ecs, logs, cluster, a.task, a.full)
+
+    if not a.run:
+        family = td["family"]
+        t = last_task(ecs, cluster, family)
+        print(f"\n{C['b']}Last run{C['0']}")
+        if t:
+            return report(ecs, logs, cluster, t, a.full)
+        s = last_from_logs(logs, group, prefix, cname) if group else None
+        if not s:
+            print(f"  {C['dim']}no recent task or log stream found{C['0']}")
+            return 0
+        tid = s["logStreamName"].rsplit("/", 1)[-1]
+        when = dt.datetime.fromtimestamp(s.get("lastEventTimestamp", 0) / 1000, dt.timezone.utc)
+        print(f"  {C['dim']}ECS no longer has the task; newest log stream {tid} (last event {tlocal(when)}){C['0']}")
+        lines = log_lines(logs, group, s["logStreamName"])
+        if a.full:
+            for l in lines:
+                print("  " + l.rstrip())
+        else:
+            shown, other = summarise(lines)
+            for lvl, d in shown:
+                c = C["bad"] if lvl in ("ERROR", "CRITICAL", "FATAL", "TEXT") else ""
+                print(f"  {c}{lvl:<7} {json.dumps(d, ensure_ascii=False)}{C['0']}")
+            if other:
+                print(f"  {C['dim']}{other} other plain-text line(s) not shown{C['0']}")
+        print(f"\n{C['dim']}read-only; --run starts one task now{C['0']}")
+        return 2 if any(l in ("ERROR", "CRITICAL", "FATAL") for l, _ in summarise(lines)[0]) else 0
+
+    kw = run_params(target, getpass.getuser())
+    r = ecs.run_task(**kw)
+    if r.get("failures"):
+        for f in r["failures"]:
+            print(f"{C['bad']}run-task failed: {f.get('reason')} {f.get('detail', '')}{C['0']}")
+        return 2
+    arn = r["tasks"][0]["taskArn"]
+    tid = arn.rsplit("/", 1)[-1]
+    print(f"\n{C['ok']}started task {tid}{C['0']}  {C['dim']}(startedBy {kw['startedBy']}){C['0']}")
+    if a.no_wait:
+        print(f"  later: run-job {env} {rule['Name']} --task {tid}")
+        return 0
+    deadline = time.time() + a.timeout * 60
+    last = None
+    while time.time() < deadline:
+        t = ecs.describe_tasks(cluster=cluster, tasks=[arn])["tasks"][0]
+        if t["lastStatus"] != last:
+            last = t["lastStatus"]
+            print(f"  {C['dim']}{dt.datetime.now(cfg.tz):%H:%M:%S} {last}{C['0']}")
+        if last == "STOPPED":
+            break
+        time.sleep(10)
+    else:
+        print(f"{C['warn']}still running after {a.timeout} min; later: run-job {env} {rule['Name']} --task {tid}{C['0']}")
+        return 1
+    print()
+    return report(ecs, logs, cluster, arn, a.full)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (BotoCoreError, ClientError) as e:
+        sys.exit(f"AWS: {e}")
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+ 

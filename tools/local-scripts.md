@@ -33,6 +33,10 @@ Every script explains itself: `<script> --help` (cert-import: no arguments, `hel
 | `sftp-activity <env> [--user u] [--since 7d] [--files]` | Who used our SFTP server(s): logins, source IPs, clients, uploads/downloads, deletes/renames, errors, auth failures (Transfer structured logs, Logs Insights). `--files` adds paths | No |
 | `encryption-report <env>... [--all] [--only rds,s3,...] [--csv FILE]` | Encryption at rest per resource (RDS + manual snapshots, S3, Secrets Manager, log groups, EBS volumes + account default, SNS, SQS, DynamoDB, ECR, EFS, ElastiCache, Backup vaults, SSM SecureString): NONE / AWS-owned / SSE-S3 / AWS-managed / CMK with the key alias, plus how a switch to a CMK works for that service (in place or new resource, what happens to existing data). Bolt resources only unless `--all`. Exit 1 if anything is not on a CMK | No |
 | `secret-check <env>/<svc>` | Checks a Secrets Manager secret's values without printing them (length and hash only) | No |
+| `secret-check <name> --expect …` | Format checks for non-service secrets: `private-key` (whole value is a plain-text key: not JSON, line breaks intact, not PuTTY, no passphrase; prints the fingerprint of the **public** half), `FIELD=ssh-public-key` (`<type> <base64>`, with fingerprint), `FIELD=int`, `FIELD=nonempty`, `keys:A,B,C`. Names without `env/` get the profile from an env word in the name, or `--env` | No |
+| `run-job <env> <name> [--run] [--task id] [--full]` | Scheduled ECS job (EventBridge rule with an ECS target): shows what the schedule runs and a summary of the last run; `--run` starts one task with the schedule's exact settings, waits, summarises the log. Summary keeps level, event, numbers and error text only (no paths or names); `--full` = raw lines. `--list` = all scheduled jobs in the env | **Yes, with `--run`** (one task). Read-only otherwise |
+| `drift-triage --from-issue` / `<stacks>` | Fresh plan per drifted stack (from the open drift issue, or given stacks), each change classified: tags-only / known (rules in `KNOWN_DRIFT_FILE`) / replace / other (attribute names only), plus a hint from state-file time vs last commit: "merged but not applied" or "changed outside Terraform". `--json` for agents. Plans go to a temp folder and are deleted; terraform's working data to `TF_CACHE_DIR`, not the repo | No (plan only) |
+| `claude-backup [--with-sessions] [--encrypt]` | Backs up Claude Code's user setup (settings, CLAUDE.md, hooks, skills, agents, commands, per-project memory, MCP definitions redacted), the workbench config (no token files) and `BACKUP_EXTRA_PATHS` to one archive in `BACKUP_DIR`; scans for credential-like content first. `--restore FILE` (dry run) / `--apply` puts it back on another machine, renaming project folders for the new home folder and OS | Writes the backup (and prunes beyond `BACKUP_KEEP`); restore only with `--apply` (overwritten files saved first) |
 | `cert-import <env> [bundle] [--import]` | Splits a certificate bundle, checks it, and imports it into ACM over the same ARN | **Yes, with `--import`** (asks first) |
 
 **Inventory scripts** (`tools/inventory/`, not linked in `~/.local/bin`; see `tools/inventory/README.md`). Without `-p`, they cover every account in `$IAC_REPO/.github/terraform-accounts.conf`.
@@ -44,7 +48,7 @@ Every script explains itself: `<script> --help` (cert-import: no arguments, `hel
 | `tools/inventory/ecs_instance_inventory.sh [-p prof] [-f csv]` | Only instances registered to an ECS cluster (shorter view of the above) | No |
 | `tools/inventory/replace_ecs_instances.sh -p prof -c cluster [-n] [-y]` | Replaces ECS hosts **one at a time** (drain, terminate, wait for the replacement). `roll-ecs-hosts` does the same in one batch | **Yes** (`-n` = dry run) |
 
-Helpers (not run directly): `_cfg.sh` (bash loader), `_cfg.py` (Python loader), `_alblogs.py` (load balancer access logs from S3, edge proxy ranges) and `_net.py` (Logs Insights queries, network interface labels, known sources).
+Helpers (not run directly): `_cfg.sh` (bash loader), `_cfg.py` (Python loader), `_tf.py` (terraform runs: git settings, terraform binary, live image tag, error lines; used by `tf-plan-many` and `drift-triage`), `_alblogs.py` (load balancer access logs from S3, edge proxy ranges) and `_net.py` (Logs Insights queries, network interface labels, known sources).
 
 Outside `tools/bin/` (not symlinked, doesn't read the config): `scripts/collect_review_evidence.py --output-dir DIR …` collects read-only evidence for a security review (S3, RDS, ECS, CloudTrail settings via `get-*`/`describe-*` calls; WAF, IdP and CSPM exports given as files) and writes a `summary.md`. `--help` lists the inputs. Changes anything? No (writes only to `--output-dir`).
 
@@ -144,6 +148,8 @@ The load balancer access logs (client IP, URL, user agent) are in S3, not CloudW
 ## Good to know
 
 - **Git modules over SSH:** `plan-service` and `tf-plan-many` set `GIT_CONFIG_*` env vars for their own run (`GIT_MODULES_OVER_SSH=1`). Child git processes inherit them, so Terraform's module clones use SSH too; no global git setting needed.
+- **No SSH key on the machine (e.g. a Windows VDI):** set `GIT_MODULES_OVER_SSH="0"` and `GIT_MODULES_VIA_GH="1"`; `tf-plan-many` and `drift-triage` then clone modules over HTTPS with the `gh auth login` session, and always set `core.longpaths=true` (Windows "Filename too long"). `plan-service` (bash) still uses only the SSH setting.
+- **Windows + tfenv:** `~/.tfenv/bin/terraform` is a bash script that Python can't start; `_tf.py` uses `~/.tfenv/versions/<selected>/terraform.exe` instead (or `TERRAFORM_BIN`).
 - **Personal data:** `sftp-activity --files`, `svc-logs`, `traffic-report`, `db-activity`, `app-attacks`, `api-endpoints --observed`, `signals-summary` and `logs-csv` in preprod/prod can show customer or personal data. Keep that output in your terminal.
 - **Edit the scripts in `tools/bin/`.** The links pick up changes at once. Never copy a script back over a link.
 - The Python scripts run with `python3 -I`, so they add their own folder to `sys.path` to find `_cfg.py`.
@@ -152,4 +158,33 @@ The load balancer access logs (client IP, URL, user agent) are in S3, not CloudW
   After changing them: `systemctl --user daemon-reload`.
 - **Repo:** this folder goes into a *private* personal repo. `config.env` is never committed, only the example.
   See [git/personal-repo-two-github-accounts.md](../git/personal-repo-two-github-accounts.md).
+ 
+## Moving to another machine (Claude Code + workbench)
+
+There is no built-in sync of `~/.claude` between machines. Three layers:
+
+1. **Git** (already): this repo (scripts, skills, notes) and the infra repo. Clone them, then run "New machine setup" above
+   and the skill links in [`claude/README.md`](../claude/README.md).
+2. **`claude-backup`** for what git doesn't hold: `~/.claude` settings, hooks, memory, MCP definitions, the workbench
+   config, local-only files (`BACKUP_EXTRA_PATHS`), and with `--with-sessions` the transcripts.
+3. **Re-create, don't copy:** Claude Code login (`/login`), AWS credentials/SSO, `gh auth login`, the GitHub token file.
+
+Schedule it (daily):
+```bash
+# Linux: crontab -e
+30 18 * * 1-5  $HOME/.local/bin/claude-backup --with-sessions --encrypt >> $HOME/.cache/claude-backup.log 2>&1
+```
+```powershell
+# Windows (Task Scheduler), Git Bash's python3:
+schtasks /Create /SC DAILY /ST 18:30 /TN claude-backup /TR "\"C:\Program Files\Git\bin\bash.exe\" -lc 'python3 -I ~/code/devops-workbench/tools/bin/claude-backup --with-sessions --encrypt'"
+```
+`--encrypt` in a scheduled run needs `BACKUP_PASSPHRASE_FILE` (mode 600, outside `BACKUP_DIR`). Keep the passphrase
+somewhere you can reach when the machine is gone (password manager).
+
+Restore on the new machine: `claude-backup --restore <file>` (dry run), then `--apply`. Overwritten files go to
+`~/.claude-restore-<time>/` first. `--map OLD=NEW` if repos live at a different path.
+
+**Where to keep backups:** transcripts contain whatever was shown in the sessions (command output, ticket text,
+sometimes data). Use storage your company approves for that (company OneDrive / network share), not this personal
+repo or a personal cloud drive.
  

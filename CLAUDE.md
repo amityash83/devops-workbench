@@ -33,6 +33,8 @@ The config file is read two ways, and both must keep working:
 - `tools/bin/_cfg.sh`: bash scripts source it with `. "$(dirname "$(readlink -f "$0")")/_cfg.sh"`. It provides `cfg_env_ok <env>`, `cfg_pat <PATTERN_KEY> <env>`, `cfg_env <KEY> <env>`, `cfg_path`, `cfg_need`.
 - `tools/bin/_cfg.py`: Python scripts parse the file and never execute it. Use `from _cfg import cfg`, then `cfg.profile(env)`, `cfg.cluster(env)`, `cfg.get(key, env=...)`, `cfg.envs`, `cfg.tz`. It also has `cfg.region`, `cfg.account(env)`, `cfg.repo()`, `cfg.live_dir(env)` and `cfg.check_env(env)`. Look there before adding a new accessor.
 
+`tools/bin/_tf.py` holds the shared terraform helpers (`tf_env`, `tf_init`, `run`, `live_tag`, `needs_image`, `first_error`, `env_of`): git settings for pinned modules (SSH or `gh`), `core.longpaths`, the terraform binary (tfenv on Windows) and an out-of-repo `TF_DATA_DIR`. `tf-plan-many` and `drift-triage` use it; put new terraform-running code there too.
+
 `pr-status` and `git-prune-merged` work from git alone and don't read the config. They act on the current repo, or on `--repo` for `pr-status`.
 
 Config rules both loaders enforce: `KEY="value"` lines only; `{env}` in `*_PATTERN` values is filled in with the environment name; per-environment keys are named `KEY_<env>`; `~` and `$HOME` are expanded; `$(...)` and backticks are refused. `ENVS` sets which environment names are valid. A missing config or missing key means exit 2.
@@ -60,3 +62,4 @@ daily-brief --no-aws ; cert-import list                 # smoke tests that don't
 ```
 
 Runtime needs: bash, Python 3.9+ with `boto3`, AWS CLI v2 with SSO profiles, git, terraform (`plan-service`), openssl (`cert-import`), and optionally gitleaks (`pr-status`).
+ 
