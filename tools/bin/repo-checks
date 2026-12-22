@@ -1,0 +1,940 @@
+#!/usr/bin/python3 -I
+"""repo-checks: which security scans and quality checks run on our repositories, wherever they are set
+up: in the repo's workflows, or at org / enterprise level (CodeQL default setup, org security
+configurations, org rulesets and the workflows they require, GitHub Apps installed for the org). Read-only.
+
+  repo-checks                          # GITHUB_ORG repos matching REPO_GLOB, read on GitHub (needs a token)
+  repo-checks --local                  # the same, from the clones in REPOS_DIR (+ IAC_REPO)
+  repo-checks owner/repo [owner/repo]  # given repos on GitHub (a clone folder is read locally)
+  repo-checks --ref preprod            # read another branch than the default
+  repo-checks --csv checks.csv         # also one CSV row per repo x check
+
+1. Workflows (.github/workflows/* on the branch): triggers (PR, push, schedule, manual), every step's
+   action and commands, `npm run <x>` expanded from package.json, repo scripts the steps call,
+   reusable workflows and composite actions followed into other repos (local clone or GitHub).
+   Repo files: CODEOWNERS, Dependabot / Renovate, .pre-commit-config.yaml, tool configs.
+2. GitHub side (token): what GitHub says ran or is on, wherever it was set up:
+   - security configuration attached to the repo (org / enterprise level) and its features;
+   - CodeQL default setup, code scanning results actually uploaded (any tool: CodeQL, Trivy,
+     Checkov, Semgrep ... with the last run), open code scanning / secret / Dependabot alerts;
+   - branch protection and rulesets (repo and org): required checks, approvals, code owners,
+     "code scanning results required", and org-required workflows, which are then read and scanned;
+   - check runs and commit statuses on the last PRs and the branch head: catches org-installed apps
+     (SonarQube, GitGuardian, Snyk, Mend, ...) that never appear in a workflow file.
+Categories: secrets, sast, deps, iac, image, policy, lint, test, pr. Per category: yes (repo workflow),
+org (org config / ruleset / required workflow), github (seen on GitHub), GAP (needed - code, Terraform
+or Dockerfile - and nothing found), GAP? (nothing in workflows and the GitHub side was not checked).
+Not visible to it: scanners that never report back to GitHub (an external tool scanning on its own).
+
+Token (GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE), read-only: contents, metadata, pull requests,
+checks, commit statuses, code scanning alerts, secret scanning alerts, Dependabot alerts, and
+administration (branch protection, security configuration). Missing permissions show as "unknown".
+Classic token: repo + security_events (authorised for SSO if the org uses it).
+
+Config (only without repo arguments): GITHUB_ORG, REPO_GLOB, REPOS_DIR, IAC_REPO.
+Exit: 0 no gaps, 1 at least one GAP or GAP?, 2 usage / config error or a repo could not be read.
+"""
+import argparse
+import base64
+import csv
+import datetime as dt
+import fnmatch
+import glob
+import json
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _gh  # noqa: E402
+from _gh import git, q  # noqa: E402
+
+try:
+    import yaml
+except ImportError:
+    sys.exit("repo-checks needs PyYAML (python3 -m pip install --user pyyaml, or apt install python3-yaml)")
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+CATS = ["secrets", "sast", "deps", "iac", "image", "policy", "lint", "test", "pr"]
+CAT_LABEL = {"secrets": "Secret scan", "sast": "SAST (code)", "deps": "Dependencies (SCA)", "iac": "IaC scan",
+             "image": "Container image", "policy": "Policy / compliance", "lint": "Lint / format / types",
+             "test": "Tests", "pr": "PR rules", "review": "Review aids"}
+
+# (category, check name, regex on a step's action + commands + inputs). Order matters only for display.
+TOOLS = [
+    ("secrets", "gitleaks", r"gitleaks"),
+    ("secrets", "TruffleHog", r"trufflehog"),
+    ("secrets", "detect-secrets", r"detect-secrets"),
+    ("secrets", "GitGuardian", r"gitguardian|ggshield"),
+    ("secrets", "GitHub secret scanning", r"secret.scanning"),
+    ("sast", "CodeQL", r"github/codeql-action|codeql database"),
+    ("sast", "Semgrep", r"semgrep"),
+    ("sast", "SonarQube / SonarCloud", r"sonarsource|sonar-scanner|sonarqube|sonarcloud|sonar\.projectkey"),
+    ("sast", "Bandit", r"\bbandit\b"),
+    ("sast", "gosec", r"\bgosec\b"),
+    ("sast", "Checkmarx", r"checkmarx"),
+    ("sast", "Veracode", r"veracode"),
+    ("sast", "Snyk Code", r"snyk code"),
+    ("deps", "Dependency review", r"actions/dependency-review-action|dependency.review"),
+    ("deps", "Socket", r"socket[- ]security"),
+    ("deps", "Snyk", r"snyk/actions|\bsnyk (test|monitor)\b"),
+    ("deps", "npm audit", r"\b(npm|yarn|pnpm) audit\b"),
+    ("deps", "pip-audit", r"pip-audit"),
+    ("deps", "Safety", r"\bsafety (check|scan)\b"),
+    ("deps", "OSV-Scanner", r"osv-scanner"),
+    ("deps", "OWASP Dependency-Check", r"dependency-check"),
+    ("deps", "Mend / WhiteSource", r"whitesource|mend\.io|wss-unified-agent"),
+    ("deps", "Black Duck", r"blackduck|synopsys-detect|detect7?\.sh"),
+    ("iac", "Checkov", r"checkov"),
+    ("iac", "tfsec", r"tfsec"),
+    ("iac", "KICS", r"\bkics\b"),
+    ("iac", "Terrascan", r"terrascan"),
+    ("image", "Grype / Anchore", r"\bgrype\b|anchore/scan-action"),
+    ("image", "Docker Scout", r"docker scout|docker/scout-action"),
+    ("image", "Prisma Cloud (twistcli)", r"twistcli|prisma-cloud|prismacloud"),
+    ("image", "Wiz", r"wizcli|wiz-cli|\bwiz[- ]?(io|scan|code)"),
+    ("image", "ECR image scan", r"start-image-scan|describe-image-scan-findings|image-scan-complete"),
+    ("policy", "Conftest / OPA", r"\bconftest\b|open-policy-agent|\bopa (eval|test)\b"),
+    ("policy", "AppSec policy-as-code", r"policy-as-code"),
+    ("lint", "terraform fmt", r"terraform fmt|terraform_fmt"),
+    ("lint", "terraform validate", r"terraform validate|terraform_validate"),
+    ("lint", "TFLint", r"tflint"),
+    ("lint", "ESLint", r"eslint"),
+    ("lint", "Stylelint", r"stylelint"),
+    ("lint", "Prettier", r"prettier"),
+    ("lint", "TypeScript (tsc)", r"\btsc\b"),
+    ("lint", "Ruff", r"\bruff\b"),
+    ("lint", "Flake8", r"flake8"),
+    ("lint", "Pylint", r"\bpylint\b"),
+    ("lint", "Black", r"\bblack (--check|\.)"),
+    ("lint", "isort", r"\bisort\b"),
+    ("lint", "mypy", r"\bmypy\b"),
+    ("lint", "Pyright", r"pyright"),
+    ("lint", "golangci-lint", r"golangci"),
+    ("lint", "ShellCheck", r"shellcheck"),
+    ("lint", "yamllint", r"yamllint"),
+    ("lint", "markdownlint", r"markdownlint"),
+    ("lint", "actionlint", r"actionlint"),
+    ("lint", "Hadolint (Dockerfile)", r"hadolint"),
+    ("lint", "pre-commit (in CI)", r"pre-commit run|pre-commit/action"),
+    ("test", "pytest", r"pytest"),
+    ("test", "Jest", r"\bjest\b"),
+    ("test", "Vitest", r"vitest"),
+    ("test", "Playwright", r"playwright test"),
+    ("test", "Cypress", r"cypress"),
+    ("test", "go test", r"\bgo test\b"),
+    ("test", "unittest", r"-m unittest"),
+    ("test", "Coverage upload", r"codecov|coveralls"),
+    ("pr", "PR title rule", r"semantic-pull-request|pull_request\.title|pr\.title|commitlint"),
+    ("review", "terraform plan", r"terraform plan"),
+]
+TOOLS = [(c, n, re.compile(rx, re.I)) for c, n, rx in TOOLS]
+
+# Tool config files: (glob on the path, category, check). "Configured" but not run in CI is reported.
+CONFIGS = [
+    (".tflint.hcl", "lint", "TFLint"), (".gitleaks.toml", "secrets", "gitleaks"),
+    (".gitleaksignore", "secrets", "gitleaks"), (".trivyignore", "iac", "Trivy (config)"),
+    ("trivy.yaml", "iac", "Trivy (config)"), (".checkov.y*ml", "iac", "Checkov"),
+    (".tfsec/*", "iac", "tfsec"), ("sonar-project.properties", "sast", "SonarQube / SonarCloud"),
+    (".semgrep.y*ml", "sast", "Semgrep"), (".semgrep/*", "sast", "Semgrep"), (".snyk", "deps", "Snyk"),
+    (".eslintrc*", "lint", "ESLint"), ("eslint.config.*", "lint", "ESLint"), (".prettierrc*", "lint", "Prettier"),
+    ("prettier.config.*", "lint", "Prettier"), ("ruff.toml", "lint", "Ruff"), (".ruff.toml", "lint", "Ruff"),
+    (".flake8", "lint", "Flake8"), (".pylintrc", "lint", "Pylint"), ("mypy.ini", "lint", "mypy"),
+    (".hadolint.y*ml", "lint", "Hadolint (Dockerfile)"), (".golangci.y*ml", "lint", "golangci-lint"),
+    (".yamllint*", "lint", "yamllint"), (".markdownlint*", "lint", "markdownlint"),
+    (".stylelintrc*", "lint", "Stylelint"), ("tsconfig.json", "lint", "TypeScript (tsc)"),
+    ("pytest.ini", "test", "pytest"), ("jest.config.*", "test", "Jest"), ("vitest.config.*", "test", "Vitest"),
+    ("playwright.config.*", "test", "Playwright"), ("conftest-exceptions.conf", "policy", "Conftest / OPA"),
+]
+PYPROJECT_TOOLS = {"ruff": "Ruff", "mypy": "mypy", "black": "Black", "isort": "isort", "pylint": "Pylint",
+                   "pytest": "pytest", "bandit": "Bandit"}
+CODE_FILES = re.compile(r"(^|/)(package\.json|pyproject\.toml|requirements[^/]*\.txt|setup\.py|go\.mod|pom\.xml|"
+                        r"build\.gradle(\.kts)?|[^/]+\.csproj|Gemfile|Cargo\.toml)$")
+TRIG = {"pull_request": "PR", "pull_request_target": "PR", "push": "push", "schedule": "schedule",
+        "workflow_dispatch": "manual", "workflow_call": "called", "merge_group": "merge-queue",
+        "release": "release", "workflow_run": "after-workflow"}
+SCRIPT_REF = re.compile(r"(?:^|[\s\"'=])(?:\./)?((?:\.github|scripts|\.claude|ci|tools|bin|hack)/[\w./-]+\.(?:sh|py|mjs|js|bash))")
+NPM_RUN = re.compile(r"\b(?:npm|pnpm|yarn)\s+(?:run(?:-script)?\s+)?([\w:.-]+)")
+NPM_BUILTIN = {"ci", "install", "i", "audit", "exec", "x", "publish", "pack", "config", "cache", "add", "dlx"}
+PLUMBING = re.compile(r"^(actions/|aws-actions/configure-aws-credentials|docker/(login|setup-|metadata)|"
+                      r"hashicorp/setup-terraform|docker/build-push-action|docker/setup-buildx|azure/login|google-github-actions/auth|mikepenz/action-junit-report|"
+                      r"\./)", re.I)
+
+
+# ---------------------------------------------------------------- reading repos at a ref
+class Src:
+    """A local clone read at one ref through git (no checkout)."""
+
+    def __init__(self, path, ref):
+        self.path, self.ref = path, ref
+        self.name = os.path.basename(path.rstrip("/"))
+        self.slug = _gh.owner_repo(path)
+        self.branch = ref.split("/", 1)[1] if ref.startswith("origin/") else ref
+        self.label = f"{ref} (local clone)"
+        r = git(path, "ls-tree", "-r", "--name-only", ref)
+        self.files = r.stdout.splitlines() if r.returncode == 0 else None
+        self._fset = set(self.files or [])
+
+    def has(self, p):
+        return p in self._fset
+
+    def read(self, p, limit=400_000):
+        if not self.has(p):
+            return None
+        r = git(self.path, "show", f"{self.ref}:{p}")
+        return r.stdout[:limit] if r.returncode == 0 else None
+
+
+class ApiSrc:
+    """A GitHub repo read at a branch / tag / sha through the API (no clone)."""
+
+    def __init__(self, gh, slug, ref):
+        self.gh, self.slug, self.ref, self.branch, self.path = gh, slug, ref, ref, None
+        self.name = slug.split("/")[1]
+        self.label = f"{ref} (GitHub)"
+        d, _ = gh.get(f"repos/{slug}/git/trees/{q(ref)}?recursive=1")
+        self.error = None if d else gh.last_error
+        blobs = [e for e in (d or {}).get("tree", []) if e.get("type") == "blob"]
+        self.files = [e["path"] for e in blobs] if d else None
+        self._sha = {e["path"]: e["sha"] for e in blobs}
+        self.truncated = bool((d or {}).get("truncated"))
+
+    def has(self, p):
+        return p in self._sha
+
+    def read(self, p, limit=400_000):
+        if not self.has(p):
+            return None
+        d, _ = self.gh.get(f"repos/{self.slug}/git/blobs/{self._sha[p]}")
+        if not d or d.get("encoding") != "base64":
+            return None
+        return base64.b64decode(d["content"]).decode("utf-8", "replace")[:limit]
+
+
+class Sources:
+    """Finds the repo behind `uses: owner/repo/...@ref`: a local clone in REPOS_DIR (local mode), else GitHub."""
+
+    def __init__(self, gh, rdir, prefer_local):
+        self.gh, self.rdir, self.prefer_local, self.cache, self._clones = gh, rdir, prefer_local, {}, None
+
+    def clones(self):
+        if self._clones is None:
+            self._clones = {}
+            for p in glob.glob(os.path.join(self.rdir or "", "*", ".git")) if self.rdir else []:
+                d = os.path.dirname(p)
+                s = _gh.owner_repo(d)
+                if s:
+                    self._clones[s.lower()] = d
+        return self._clones
+
+    def get(self, slug, ref=None):
+        key = (slug.lower(), ref)
+        if key in self.cache:
+            return self.cache[key]
+        src = None
+        local = self.clones().get(slug.lower()) if self.prefer_local else None
+        if local:
+            want = f"origin/{ref}" if ref else None
+            if want and git(local, "rev-parse", "--verify", "--quiet", want).returncode == 0:
+                src = Src(local, want)
+            elif _gh.default_branch(local):
+                src = Src(local, _gh.default_branch(local))
+        if src is None and self.gh and (self.gh.tok or not self.prefer_local):
+            src = ApiSrc(self.gh, slug, ref or "HEAD")
+            if src.files is None and ref:
+                src = ApiSrc(self.gh, slug, "HEAD")
+            if src.files is None:
+                src = None
+        self.cache[key] = src
+        return src
+
+
+# ---------------------------------------------------------------- workflow scanning
+def triggers(doc):
+    on = doc.get("on", doc.get(True))
+    if isinstance(on, str):
+        on = {on: None}
+    elif isinstance(on, list):
+        on = {k: None for k in on}
+    elif not isinstance(on, dict):
+        return []
+    out = []
+    for k, v in on.items():
+        label = TRIG.get(k, k)
+        bits = []
+        if isinstance(v, dict):
+            br = v.get("branches")
+            if br and label in ("PR", "push"):
+                br = br if isinstance(br, list) else [br]
+                bits.append(",".join(map(str, br[:3])) + ("…" if len(br) > 3 else ""))
+            if v.get("paths") or v.get("paths-ignore"):
+                bits.append("paths")
+        out.append(f"{label}[{'; '.join(bits)}]" if bits else label)
+    return out
+
+
+def blocking_flag(*objs):
+    for o in objs:
+        if isinstance(o, dict) and str(o.get("continue-on-error", "")).lower() == "true":
+            return False
+    return True
+
+
+class Scanner:
+    def __init__(self, src, res, depth=4):
+        self.src, self.res, self.depth = src, res, depth
+        self.hits = []          # dicts: cat, check, workflow, via, triggers, blocking
+        self.other_actions = set()
+        self.plain_pr_workflows = []
+        self.notes = []
+        self.docker_build = False
+        self._npm = {}
+        self.npm = self.npm_for("")
+
+    def npm_for(self, wd):
+        wd = re.sub(r"^(\./)+", "", str(wd or "")).rstrip("/")
+        wd = "" if wd in (".", "${{ github.workspace }}") else wd
+        if wd not in self._npm:
+            pj = self.src.read(f"{wd}/package.json" if wd else "package.json")
+            try:
+                self._npm[wd] = (json.loads(pj).get("scripts") or {}) if pj else {}
+            except ValueError:
+                self._npm[wd] = {}
+        return self._npm[wd]
+
+    # expand `npm run x` and repo scripts so the commands they hide are matched too
+    def expand(self, text, owner_src, seen=None, level=0):
+        seen = seen if seen is not None else set()
+        extra = []
+        if level > 3:
+            return text
+        for m in NPM_RUN.finditer(text):
+            s = m[1]
+            s = "test" if s in ("t", "test") else s
+            if s in NPM_BUILTIN or s in seen:
+                continue
+            seen.add(s)
+            for k in (s, f"pre{s}", f"post{s}"):
+                if k in self.npm:
+                    extra.append(self.expand(self.npm[k], owner_src, seen, level + 1))
+        for m in SCRIPT_REF.finditer(text):
+            p = m[1]
+            if p in seen:
+                continue
+            seen.add(p)
+            body = self.src.read(p, 60_000) or (owner_src.read(p, 60_000) if owner_src is not self.src else None)
+            if body:
+                extra.append(self.expand(body, owner_src, seen, level + 1))
+        return text + "\n" + "\n".join(extra)
+
+    def match_step(self, text, wf, via, trig, blocking):
+        found, advisory = [], set()
+        low = text.lower()
+        for cat, name, rx in TOOLS:
+            ms = list(rx.finditer(text))
+            if ms:
+                found.append((cat, name))
+                for m in ms:
+                    end = text.find("\n", m.end())
+                    line = text[text.rfind("\n", 0, m.start()) + 1:end if end >= 0 else len(text)]
+                    if re.search(r"\|\|\s*(true|exit 0|:)(\s|$|;)", line):
+                        advisory.add(name)
+        if not any(c == "test" for c, _ in found) and re.search(r"\b(npm|yarn|pnpm) (run )?test\b", text):
+            found.append(("test", "npm test (script)"))
+        if "trivy" in low:
+            if re.search(r"scan-type['\"]?\s*[:=]\s*['\"]?(config|iac)|trivy (config|iac)", low):
+                found.append(("iac", "Trivy (config)"))
+            if re.search(r"scan-type['\"]?\s*[:=]\s*['\"]?image|trivy image|image-ref", low):
+                found.append(("image", "Trivy (image)"))
+            if re.search(r"scan-type['\"]?\s*[:=]\s*['\"]?(fs|repo)|trivy (fs|repo|rootfs)", low):
+                found.append(("deps", "Trivy (fs)"))
+            if not any(n.startswith("Trivy") for _, n in found):
+                found.append(("image", "Trivy (image)") if "image" in low else ("iac", "Trivy (config)"))
+        if re.search(r"docker/build-push-action|docker (buildx )?build\b", low):
+            self.docker_build = True
+        for cat, name in found:
+            self.hits.append({"cat": cat, "check": name, "workflow": wf, "via": via, "triggers": trig,
+                              "blocking": blocking and name not in advisory})
+        return bool(found)
+
+    def scan_steps(self, steps, owner_src, wf, via, trig, job, level):
+        any_hit = False
+        for st in steps or []:
+            if not isinstance(st, dict):
+                continue
+            uses = str(st.get("uses") or "")
+            blocking = blocking_flag(job, st)
+            text = "\n".join([uses, str(st.get("run") or ""), json.dumps(st.get("with") or {}),
+                              json.dumps(st.get("env") or {})])
+            wd = st.get("working-directory") or (((job.get("defaults") or {}).get("run") or {}).get("working-directory"))
+            self.npm = self.npm_for(wd if owner_src is self.src else "")
+            text = self.expand(text, owner_src)
+            hit = self.match_step(text, wf, via, trig, blocking)
+            any_hit |= hit
+            if uses and not uses.startswith("docker://") and not (hit and any(rx.search(uses) for _, _, rx in TOOLS) or "trivy" in uses):
+                any_hit |= self.follow_action(uses, owner_src, wf, via, trig, job, level)
+        return any_hit
+
+    def follow_action(self, uses, owner_src, wf, via, trig, job, level):
+        """Composite actions: ./path (same repo) or owner/repo/path@ref (local clone or GitHub)."""
+        if level >= self.depth:
+            return False
+        if uses.startswith("./"):
+            src, path = owner_src, uses[2:].rstrip("/")
+            label = uses
+        else:
+            m = re.match(r"^([^/@]+)/([^/@]+)(/[^@]*)?@(.+)$", uses)
+            if not m:
+                return False
+            if PLUMBING.match(uses):
+                return False
+            src = self.res.get(f"{m[1]}/{m[2]}", m[4])
+            if not src:
+                self.other_actions.add(uses.split("@")[0])
+                return False
+            path, label = (m[3] or "").strip("/"), f"{m[2]}/{(m[3] or '').strip('/')}".rstrip("/")
+        body = None
+        for f in ("action.yml", "action.yaml"):
+            body = src.read(f"{path}/{f}" if path else f)
+            if body:
+                break
+        if not body:
+            return False
+        try:
+            doc = yaml.safe_load(body) or {}
+        except yaml.YAMLError:
+            return False
+        runs = doc.get("runs") or {}
+        if runs.get("using") != "composite":
+            if not uses.startswith("./"):
+                self.other_actions.add(uses.split("@")[0] + f" ({runs.get('using', '?')} action)")
+            return False
+        return self.scan_steps(runs.get("steps"), src, wf, via + [label], trig, job, level + 1)
+
+    def scan_workflow(self, src, path, wf, via, trig, level=0):
+        body = src.read(path)
+        if body is None:
+            self.notes.append(f"{' → '.join([wf] + via)}: {path} not readable in {src.slug or src.name}")
+            return False
+        try:
+            doc = yaml.safe_load(body) or {}
+        except yaml.YAMLError as e:
+            self.notes.append(f"{path}: YAML error ({str(e).splitlines()[0]})")
+            return False
+        if not isinstance(doc, dict):
+            return False
+        if trig is None:
+            trig = triggers(doc)
+        any_hit = False
+        for jname, job in (doc.get("jobs") or {}).items():
+            if not isinstance(job, dict):
+                continue
+            uses = str(job.get("uses") or "")
+            if uses:
+                any_hit |= self.follow_workflow(uses, src, wf, via, trig, level)
+                continue
+            any_hit |= self.scan_steps(job.get("steps"), src, wf, via, trig, job, level)
+        return any_hit
+
+    def follow_workflow(self, uses, owner_src, wf, via, trig, level):
+        if level >= self.depth:
+            return False
+        if uses.startswith("./"):
+            return self.scan_workflow(owner_src, uses[2:], wf, via + [uses[2:].split("/")[-1]], trig, level + 1)
+        m = re.match(r"^([^/]+)/([^/]+)/(.+?)@(.+)$", uses)
+        if not m:
+            return False
+        src = self.res.get(f"{m[1]}/{m[2]}", m[4])
+        if not src:
+            self.notes.append(f"{wf} calls {m[1]}/{m[2]}/{m[3]}@{m[4]}: not readable (no local clone"
+                              f"{', no token' if not (self.res.gh and self.res.gh.tok) else ', no access'}), not followed")
+            return False
+        return self.scan_workflow(src, m[3], wf, via + [f"{m[2]}/{m[3].split('/')[-1]}"], trig, level + 1)
+
+    def run(self):
+        wfs = sorted(f for f in self.src.files if re.match(r"^\.github/workflows/[^/]+\.ya?ml$", f))
+        for p in wfs:
+            wf = p.split("/")[-1]
+            body = self.src.read(p) or ""
+            try:
+                trig = triggers(yaml.safe_load(body) or {})
+            except yaml.YAMLError:
+                trig = []
+            hit = self.scan_workflow(self.src, p, wf, [], None)
+            if not hit and any(t.startswith(("PR", "push")) for t in trig) and "called" not in trig:
+                try:
+                    jobs = list((yaml.safe_load(body) or {}).get("jobs") or {})
+                except (yaml.YAMLError, AttributeError):
+                    jobs = []
+                self.plain_pr_workflows.append(f"{wf} ({', '.join(trig)}; jobs: {', '.join(jobs[:6]) or '-'})")
+        return wfs
+
+
+# ---------------------------------------------------------------- repo files
+def repo_files(src):
+    out = {"codeowners": None, "dependabot": None, "renovate": False, "precommit": None, "configs": []}
+    for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"):
+        if src.has(p):
+            out["codeowners"] = p
+    for p in (".github/dependabot.yml", ".github/dependabot.yaml"):
+        if src.has(p):
+            try:
+                d = yaml.safe_load(src.read(p)) or {}
+                out["dependabot"] = sorted({u.get("package-ecosystem", "?") for u in d.get("updates") or []})
+            except yaml.YAMLError:
+                out["dependabot"] = ["unparsable"]
+    out["renovate"] = any(src.has(p) for p in ("renovate.json", "renovate.json5", ".github/renovate.json",
+                                               ".github/renovate.json5", ".renovaterc", ".renovaterc.json"))
+    if src.has(".pre-commit-config.yaml"):
+        try:
+            d = yaml.safe_load(src.read(".pre-commit-config.yaml")) or {}
+            out["precommit"] = sorted({h.get("id", "?") for r in d.get("repos") or [] for h in r.get("hooks") or []})
+        except yaml.YAMLError:
+            out["precommit"] = ["unparsable"]
+    seen = set()
+    for f in src.files:
+        base = f.split("/")[-1]
+        rel = "/".join(f.split("/")[-2:])
+        for pat, cat, name in CONFIGS:
+            if (fnmatch.fnmatch(base, pat) or fnmatch.fnmatch(rel, pat)) and "node_modules/" not in f:
+                if (cat, name) not in seen:
+                    seen.add((cat, name))
+                    out["configs"].append((cat, name, f))
+    if src.has("pyproject.toml"):
+        body = src.read("pyproject.toml") or ""
+        for key, name in PYPROJECT_TOOLS.items():
+            if re.search(rf"^\[tool\.{key}(\.|\])", body, re.M) and name not in {n for _, n, _ in out["configs"]}:
+                cat = "test" if name == "pytest" else "sast" if name == "Bandit" else "lint"
+                out["configs"].append((cat, name, "pyproject.toml"))
+    return out
+
+
+def repo_kind(src, docker_build):
+    return {"code": any(CODE_FILES.search(f) for f in src.files if "node_modules/" not in f),
+            "tf": any(f.endswith(".tf") for f in src.files),
+            "docker": docker_build or any(re.search(r"(^|/)Dockerfile[^/]*$", f) for f in src.files)}
+
+
+# ---------------------------------------------------------------- GitHub side (token)
+def classify(name, default=None):
+    """Categories / check names a tool or check-run name stands for."""
+    out = [(c, n) for c, n, rx in TOOLS if rx.search(name)]
+    low = name.lower()
+    if "trivy" in low:
+        out.append(("image", "Trivy (image)") if "image" in low or "container" in low else ("iac", "Trivy (config)"))
+    if not out and default:
+        out.append((default, name))
+    return out
+
+
+def sev_counts(items, getter):
+    n = {}
+    for it in items:
+        k = (getter(it) or "?").lower()
+        n[k] = n.get(k, 0) + 1
+    order = ["critical", "high", "medium", "moderate", "low", "error", "warning", "note", "?"]
+    return ", ".join(f"{k} {n[k]}" for k in sorted(n, key=lambda x: order.index(x) if x in order else 99))
+
+
+def github_evidence(gh, slug, branch):
+    """What GitHub itself says ran or is switched on, wherever it was set up (repo, org, enterprise).
+    Returns {"settings": {label: value}, "hits": [...], "org_workflows": [(slug, path, ref)], "apps": set()}."""
+    ev = {"settings": {}, "hits": [], "org_workflows": [], "apps": set()}
+    S = ev["settings"]
+
+    def hit(cat, check, trig, where, source):
+        ev["hits"].append({"cat": cat, "check": check, "trig": trig, "where": where, "source": source})
+
+    repo, _ = gh.get(f"repos/{slug}")
+    if repo is None:
+        S["error"] = f"repo not readable with this token ({gh.last_error})"
+        return ev
+    sa = repo.get("security_and_analysis") or {}
+    st_ = lambda k: (sa.get(k) or {}).get("status") or "unknown"  # noqa: E731
+
+    # org / enterprise security configuration attached to the repo
+    org_cfg = {}
+    d, st = gh.get(f"repos/{slug}/code-security-configuration")
+    if d and d.get("configuration"):
+        c = d["configuration"]
+        org_cfg = c
+        S["security configuration"] = f"{c.get('name')} ({c.get('target_type')} level, {d.get('status', '?')})"
+        where = f"security configuration '{c.get('name')}' ({c.get('target_type')})"
+        if c.get("code_scanning_default_setup") == "enabled":
+            hit("sast", "CodeQL default setup", "org config", where, "org")
+        if c.get("secret_scanning") == "enabled":
+            hit("secrets", "GitHub secret scanning", "org config", where, "org")
+        if c.get("secret_scanning_push_protection") == "enabled":
+            hit("secrets", "Push protection", "org config", where, "org")
+        if c.get("dependabot_alerts") == "enabled":
+            hit("deps", "Dependabot alerts", "org config", where, "org")
+    else:
+        S["security configuration"] = "none attached" if st in (200, 204, 404) else f"unknown ({gh.last_error})"
+
+    S["secret scanning"] = st_("secret_scanning")
+    S["push protection"] = st_("secret_scanning_push_protection")
+    S["Dependabot security updates"] = st_("dependabot_security_updates")
+
+    # CodeQL default setup (shows "configured" also when the org switched it on)
+    d, st = gh.get(f"repos/{slug}/code-scanning/default-setup")
+    if st == 200 and d:
+        S["CodeQL default setup"] = d.get("state", "?") + (f" ({', '.join(d.get('languages') or [])}; {d.get('schedule') or 'no schedule'})" if d.get("state") == "configured" else "")
+        if d.get("state") == "configured" and org_cfg.get("code_scanning_default_setup") != "enabled":
+            hit("sast", "CodeQL default setup", "GitHub (PR + push + weekly)", f"languages: {', '.join(d.get('languages') or [])}", "github")
+    else:
+        S["CodeQL default setup"] = f"unknown ({gh.last_error})"
+
+    # code scanning results actually uploaded, from any tool (CodeQL, Trivy, Checkov, Semgrep, ... SARIF)
+    an, st = gh.pages(f"repos/{slug}/code-scanning/analyses", limit=3)
+    if an:
+        tools = {}
+        for x in an:
+            t = tools.setdefault((x.get("tool") or {}).get("name") or "?", {"n": 0, "last": "", "refs": set()})
+            t["n"] += 1
+            t["last"] = max(t["last"], x.get("created_at") or "")
+            t["refs"].add((x.get("ref") or "").replace("refs/heads/", "").replace("refs/pull/", "PR "))
+        parts = []
+        for name, t in sorted(tools.items()):
+            age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(t["last"].replace("Z", "+00:00"))).days if t["last"] else None
+            refs = ", ".join(sorted(r for r in t["refs"] if r)[:3])
+            parts.append(f"{name} (last {age}d ago)")
+            for cat, check in classify(name, "sast"):
+                hit(cat, check, f"code scanning results, last {age}d ago", f"{t['n']} recent analyses on {refs}", "github")
+        S["code scanning results"] = ", ".join(parts)
+    else:
+        S["code scanning results"] = "none" if st in (200, 404) else f"unknown ({gh.last_error})"
+        if gh.last_error:
+            S["code scanning results"] += f" ({gh.last_error})"
+    al, st = gh.pages(f"repos/{slug}/code-scanning/alerts?state=open", limit=5)
+    if al is not None:
+        S["open code scanning alerts"] = f"{len(al)}" + (f" ({sev_counts(al, lambda x: (x.get('rule') or {}).get('security_severity_level') or (x.get('rule') or {}).get('severity'))})" if al else "")
+
+    sl, st = gh.pages(f"repos/{slug}/secret-scanning/alerts?state=open", limit=3)
+    if sl is not None:
+        S["open secret scanning alerts"] = str(len(sl))
+        if org_cfg.get("secret_scanning") != "enabled":
+            hit("secrets", "GitHub secret scanning", "GitHub (every push)", "secret scanning alerts endpoint is on", "github")
+    else:
+        S["open secret scanning alerts"] = f"n/a ({gh.last_error})"
+
+    dl, st = gh.pages(f"repos/{slug}/dependabot/alerts?state=open", limit=5)
+    if dl is not None:
+        S["open Dependabot alerts"] = f"{len(dl)}" + (f" ({sev_counts(dl, lambda x: (x.get('security_advisory') or {}).get('severity'))})" if dl else "")
+        if org_cfg.get("dependabot_alerts") != "enabled":
+            hit("deps", "Dependabot alerts", "GitHub (dependency graph)", "Dependabot alerts are on", "github")
+    else:
+        S["open Dependabot alerts"] = f"n/a ({gh.last_error})"
+
+    # branch protection + rulesets (repo and org level)
+    req, approvals, owners = {}, 0, False
+    p, st = gh.get(f"repos/{slug}/branches/{q(branch)}/protection")
+    if p:
+        rsc = p.get("required_status_checks") or {}
+        for ctx in set(rsc.get("contexts") or []) | {c.get("context") for c in rsc.get("checks") or []}:
+            req[ctx] = "branch protection"
+        rpr = p.get("required_pull_request_reviews") or {}
+        approvals = max(approvals, rpr.get("required_approving_review_count") or 0)
+        owners |= bool(rpr.get("require_code_owner_reviews"))
+    prot = "yes" if p else "no" if st == 404 else f"unknown ({gh.last_error})"
+    rules, _ = gh.get(f"repos/{slug}/rules/branches/{q(branch)}")
+    org_rules = 0
+    for r in rules or []:
+        par = r.get("parameters") or {}
+        org = r.get("ruleset_source_type") == "Organization"
+        org_rules += org
+        src = f"{'org' if org else 'repo'} ruleset {r.get('ruleset_source', '')}".strip()
+        if r.get("type") == "required_status_checks":
+            for c in par.get("required_status_checks") or []:
+                req[c.get("context")] = src
+        elif r.get("type") == "pull_request":
+            approvals = max(approvals, par.get("required_approving_review_count") or 0)
+            owners |= bool(par.get("require_code_owner_review"))
+        elif r.get("type") == "code_scanning":
+            for t in par.get("code_scanning_tools") or []:
+                for cat, check in classify(t.get("tool", "?"), "sast"):
+                    hit(cat, check, "required by " + ("org" if org else "repo") + " ruleset",
+                        f"{src}: {t.get('tool')} results must pass (alerts {t.get('alerts_threshold')}, security {t.get('security_alerts_threshold')})",
+                        "org" if org else "github")
+        elif r.get("type") == "workflows":
+            for w in par.get("workflows") or []:
+                rr, _ = gh.get(f"repositories/{w.get('repository_id')}")
+                if rr:
+                    ev["org_workflows"].append((rr["full_name"], w.get("path"), w.get("ref") or w.get("sha")))
+                    req[f"workflow {rr['name']}/{w.get('path')}"] = src
+    S["branch protection"] = prot + (f"; rulesets: {len(rules)} rule(s), {org_rules} from the org" if rules else "")
+    S["required approvals"] = str(approvals)
+    S["code owner review"] = "required" if owners else "not required"
+    S["required checks"] = ", ".join(f"{k} [{v}]" for k, v in sorted(req.items()) if k) or "none"
+
+    # checks that actually reported on recent commits: catches GitHub Apps installed for the whole org
+    prs, _ = gh.get(f"repos/{slug}/pulls?state=all&sort=updated&direction=desc&per_page=5")
+    shas = [(f"PR #{x['number']}", x["head"]["sha"]) for x in prs or []]
+    b, _ = gh.get(f"repos/{slug}/branches/{q(branch)}")
+    if b:
+        shas.append((branch, b["commit"]["sha"]))
+    seen = set()
+    for label, sha in shas:
+        runs, _ = gh.get(f"repos/{slug}/commits/{sha}/check-runs?per_page=100")
+        stat, _ = gh.get(f"repos/{slug}/commits/{sha}/status")
+        found = [((x.get("app") or {}).get("slug") or "?", x.get("name") or "?") for x in (runs or {}).get("check_runs", [])]
+        found += [("commit status", x.get("context") or "?") for x in (stat or {}).get("statuses", [])]
+        for app, name in found:
+            if (app, name) in seen:
+                continue
+            seen.add((app, name))
+            cl = classify(f"{app} {name}")
+            for cat, check in cl:
+                hit(cat, check, f"check '{name}'" + ("" if app == "github-actions" else f" by app {app}"),
+                    f"reported on {label}", "github")
+            if not cl and app not in ("github-actions", "dependabot", "github-advanced-security"):
+                ev["apps"].add(f"{app}: {name}")
+    return ev
+
+
+# ---------------------------------------------------------------- main
+def targets(a, gh):
+    """[(kind, value)] with kind 'local' (folder) or 'api' (owner/repo), and REPOS_DIR."""
+    rdir = os.path.expanduser("~/code")
+    if a.repos:
+        out = []
+        for r in a.repos:
+            p = os.path.abspath(os.path.expanduser(r))
+            if os.path.isdir(p):
+                out.append(("local", p))
+            else:
+                s = _gh.parse_slug(r)
+                if not s:
+                    print(f"repo-checks: '{r}' is neither a folder nor owner/repo", file=sys.stderr)
+                    sys.exit(2)
+                out.append(("api", s))
+        return out, rdir, None
+    from _cfg import cfg
+    rdir = cfg.get("REPOS_DIR", "~/code")
+    pat = cfg.get("REPO_GLOB", "")
+    org = cfg.raw.get("GITHUB_ORG", "")
+    if not pat:
+        print("repo-checks: give repos, or set REPO_GLOB (and GITHUB_ORG or REPOS_DIR) in the workbench config", file=sys.stderr)
+        sys.exit(2)
+    iac = cfg.get("IAC_REPO") if cfg.raw.get("IAC_REPO") else None
+    note = None
+    if org and gh.tok and not a.local:
+        repos, problem = _gh.org_repos(gh, org, pat)
+        if problem:
+            print(f"repo-checks: {problem}", file=sys.stderr)
+            sys.exit(2)
+        out = [("api", r["full_name"]) for r in repos if not r.get("archived")]
+        iac_slug = _gh.owner_repo(iac) if iac and os.path.isdir(iac) else None
+        if iac_slug and ("api", iac_slug) not in out:
+            out.append(("api", iac_slug))
+        return out, rdir, f"{org}/{pat} on GitHub: {len(out)} repo(s)" + (
+            f", {sum(1 for r in repos if r.get('archived'))} archived skipped" if any(r.get("archived") for r in repos) else "")
+    if org and not gh.tok and not a.local:
+        note = "no GitHub token: reading local clones instead of GitHub"
+    found = [p for p in sorted(glob.glob(os.path.join(rdir, pat))) if os.path.isdir(os.path.join(p, ".git"))]
+    if iac and os.path.isdir(iac) and os.path.abspath(iac) not in found:
+        found.append(os.path.abspath(iac))
+    return [("local", p) for p in found], rdir, note
+
+
+CI_TRIGS = ("PR", "push", "merge-queue", "schedule", "GitHub schedule", "bot schedule")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("repos", nargs="*", help="owner/repo or a clone folder (default: GITHUB_ORG/REPO_GLOB on GitHub)")
+    ap.add_argument("--ref", help="branch to read (default: the repo's default branch)")
+    ap.add_argument("--local", action="store_true", help="without repo arguments: local clones in REPOS_DIR, not GitHub")
+    ap.add_argument("--csv", metavar="FILE", help="write one row per repo x check")
+    ap.add_argument("--no-fetch", action="store_true", help="local clones: use what is already fetched")
+    ap.add_argument("--no-github", action="store_true", help="skip the GitHub-side part (settings, results, apps)")
+    ap.add_argument("--depth", type=int, default=4, help="how deep to follow reusable workflows / actions (4)")
+    a = ap.parse_args()
+
+    gh, gh_note = _gh.client("repo-checks")
+    tlist, rdir, sel_note = targets(a, gh)
+    if sel_note:
+        print(f"{C['dim']}{sel_note}{C['0']}")
+    if not tlist:
+        print("No repositories found.", file=sys.stderr)
+        return 2
+    checked_gh = bool(gh.tok) and not a.no_github
+    res = Sources(gh, os.path.expanduser(rdir), prefer_local=any(k == "local" for k, _ in tlist))
+
+    rows, matrix, rc = [], [], 0
+    for kind_, val in tlist:
+        fetched = ""
+        if kind_ == "local":
+            path, name = val, os.path.basename(val.rstrip("/"))
+            if not os.path.isdir(os.path.join(path, ".git")):
+                print(f"\n{C['bad']}{name}: not a git clone ({path}){C['0']}")
+                rc = 2
+                continue
+            if not a.no_fetch:
+                r = git(path, "fetch", "--quiet", "--prune", "origin")
+                fetched = "" if r.returncode == 0 else f"  {C['warn']}(fetch failed, using what is local){C['0']}"
+            ref = f"origin/{a.ref}" if a.ref else _gh.default_branch(path)
+            if not ref or git(path, "rev-parse", "--verify", "--quiet", ref).returncode != 0:
+                print(f"\n{C['bad']}{name}: ref {ref or '(default branch)'} not found{C['0']}")
+                rc = 2
+                continue
+            src = Src(path, ref)
+        else:
+            info, _ = gh.get(f"repos/{val}")
+            if not info:
+                print(f"\n{C['bad']}{val}: not readable on GitHub ({gh.last_error}){'' if gh.tok else ' - no token'}{C['0']}")
+                rc = 2
+                continue
+            src = ApiSrc(gh, val, a.ref or info["default_branch"])
+            name = src.name
+            if src.files is None:
+                print(f"\n{C['bad']}{val}: branch {src.ref} not readable ({src.error}){C['0']}")
+                rc = 2
+                continue
+        res.cache[((src.slug or name).lower(), None)] = src
+        sc = Scanner(src, res, a.depth)
+        wfs = sc.run()
+        slug = src.slug
+        ev = github_evidence(gh, slug, src.branch) if checked_gh and slug else None
+        for oslug, opath, oref in (ev or {}).get("org_workflows", []):
+            osrc = res.get(oslug, oref)
+            label = f"org-required {oslug.split('/')[1]}/{opath.split('/')[-1]}"
+            if osrc:
+                sc.scan_workflow(osrc, opath, label, [], ["org-required"])
+            else:
+                sc.notes.append(f"{label}: not readable")
+        files = repo_files(src)
+        kind = repo_kind(src, sc.docker_build)
+
+        # merge hits per (cat, check)
+        merged = {}
+        for h in sc.hits:
+            k = (h["cat"], h["check"])
+            org_req = "org-required" in h["triggers"]
+            m = merged.setdefault(k, {"where": [], "trig": [], "blocking": True, "source": "org" if org_req else "ci"})
+            if not org_req:
+                m["source"] = "ci"
+            where = " → ".join([h["workflow"], *h["via"]])
+            if where not in m["where"]:
+                m["where"].append(where)
+            for t in h["triggers"]:
+                if t not in m["trig"]:
+                    m["trig"].append(t)
+            m["blocking"] &= h["blocking"]
+        if files["dependabot"]:
+            merged[("deps", "Dependabot version updates")] = {"where": [f".github/dependabot.yml ({', '.join(files['dependabot'])})"],
+                                                              "trig": ["GitHub schedule"], "blocking": False, "source": "config"}
+        if files["renovate"]:
+            merged[("deps", "Renovate")] = {"where": ["renovate config"], "trig": ["bot schedule"], "blocking": False, "source": "config"}
+        for h in (ev or {}).get("hits", []):
+            k = (h["cat"], h["check"])
+            if k in merged:
+                if merged[k]["source"] in ("ci", "config") or h["where"] in merged[k]["where"]:
+                    continue
+                merged[k]["where"].append(h["where"])
+                continue
+            merged[k] = {"where": [h["where"]], "trig": [h["trig"]], "blocking": True, "source": h["source"]}
+
+        need = {"secrets": True, "sast": kind["code"], "deps": kind["code"], "iac": kind["tf"],
+                "image": kind["docker"], "lint": kind["code"] or kind["tf"], "test": kind["code"]}
+        status = {}
+        for cat in CATS:
+            ms = [m for (c, _), m in merged.items() if c == cat]
+            if any(m["source"] in ("ci", "config") and any(t.split("[")[0] in CI_TRIGS for t in m["trig"]) for m in ms):
+                status[cat] = "yes"
+            elif any(m["source"] == "org" for m in ms):
+                status[cat] = "org"
+            elif any(m["source"] == "github" for m in ms):
+                status[cat] = "github"
+            elif need.get(cat):
+                status[cat] = "GAP" if checked_gh else "GAP?"
+            else:
+                status[cat] = "-"
+        gaps = [c for c in CATS if status[c].startswith("GAP")]
+        if gaps and rc == 0:
+            rc = 1
+        matrix.append((name, status))
+
+        # ------------------------------------------------------------ print
+        what = [k for k, v in (("code", kind["code"]), ("terraform", kind["tf"]), ("docker", kind["docker"])) if v]
+        print(f"\n{C['b']}{name}{C['0']}  {C['dim']}{slug or 'not on github.com'} · read {src.label} · "
+              f"{len(wfs)} workflow(s) · has {', '.join(what) or 'no code'}{C['0']}{fetched}")
+        tag = {"org": f" {C['ok']}[org]{C['0']}", "github": f" {C['ok']}[GitHub]{C['0']}"}
+        for cat in CATS + ["review"]:
+            items = sorted((k[1], v) for k, v in merged.items() if k[0] == cat)
+            if not items and not status.get(cat, "").startswith("GAP"):
+                continue
+            print(f"  {C['b']}{CAT_LABEL[cat]}{C['0']}")
+            if not items:
+                print(f"    {C['bad']}{'GAP: nothing found' if checked_gh else 'GAP?: nothing in workflows (GitHub side not checked)'}{C['0']}")
+            for check, m in items:
+                trig = ", ".join(m["trig"]) or "?"
+                nb = f" {C['warn']}(advisory: continue-on-error / || true, does not fail the run){C['0']}" if not m["blocking"] and m["source"] == "ci" else ""
+                manual = f" {C['warn']}(manual only){C['0']}" if m["source"] == "ci" and all(t.split("[")[0] in ("manual", "called") for t in m["trig"]) else ""
+                print(f"    {check:<28} {trig:<34} {C['dim']}{'; '.join(m['where'][:3])}{C['0']}{tag.get(m['source'], '')}{nb}{manual}")
+                rows.append({"repo": slug or name, "category": cat, "check": check, "triggers": trig,
+                             "where": " | ".join(m["where"]), "blocking": "yes" if m["blocking"] else "no", "source": m["source"]})
+
+        ci_checks = {k[1] for k in merged}
+        idle = [(c, n, f) for c, n, f in files["configs"] if n not in ci_checks]
+        print(f"  {C['b']}Repo files{C['0']}")
+        print(f"    CODEOWNERS ({files['codeowners']})" if files["codeowners"] else f"    {C['warn']}no CODEOWNERS{C['0']}")
+        if files["precommit"]:
+            print(f"    pre-commit hooks (local only unless CI runs them): {', '.join(files['precommit'])}")
+        if idle:
+            print("    configured but not seen running: " + ", ".join(f"{n} ({f})" for _, n, f in idle))
+        if sc.other_actions:
+            print(f"    actions not followed (check what they do): {', '.join(sorted(sc.other_actions))}")
+        if sc.plain_pr_workflows:
+            print("    PR/push workflows with no known tool (custom checks?):")
+            for w in sc.plain_pr_workflows:
+                print(f"      {w}")
+        for n in sc.notes:
+            print(f"    {C['dim']}{n}{C['0']}")
+        if ev:
+            print(f"  {C['b']}GitHub side{C['0']} {C['dim']}(repo, org and enterprise settings; {src.branch}){C['0']}")
+            for k, v in ev["settings"].items():
+                good = v.startswith(("enabled", "configured", "yes", "required")) or k == "security configuration" and not v.startswith(("none", "unknown"))
+                bad = v.startswith(("disabled", "not-configured", "none", "no", "not required")) or v == "0" and k == "required approvals"
+                print(f"    {k:<28} {C['ok'] if good else C['warn'] if bad else ''}{v}{C['0']}")
+            if ev["apps"]:
+                print(f"    other apps / statuses reporting checks: {', '.join(sorted(ev['apps']))}")
+        if gaps:
+            print(f"  {C['bad']}Gaps: {', '.join(CAT_LABEL[g] for g in gaps)}{C['0']}")
+
+    # ---------------------------------------------------------------- matrix
+    if len(matrix) > 1:
+        w = max(len(n) for n, _ in matrix) + 2
+        print(f"\n{C['b']}Summary{C['0']}  {C['dim']}yes = repo workflow · org = org ruleset / org security configuration / "
+              f"org-required workflow · github = seen on GitHub (scan results, alerts, app checks) · GAP = needed, nothing found · "
+              f"GAP? = nothing in workflows, GitHub side not checked · - = not applicable{C['0']}")
+        print(" " * w + "".join(f"{c:<9}" for c in CATS))
+        for n, st in matrix:
+            cells = []
+            for c in CATS:
+                v = st[c]
+                col = C["ok"] if v in ("yes", "org", "github") else C["bad"] if v.startswith("GAP") else C["dim"]
+                cells.append(f"{col}{v:<9}{C['0']}")
+            print(f"{n:<{w}}" + "".join(cells))
+    if not checked_gh:
+        why = "--no-github" if a.no_github else (gh_note or "no token")
+        print(f"\n{C['warn']}GitHub side not checked ({why}): org-level CodeQL, secret scanning, Dependabot alerts, org rulesets "
+              f"and org-installed apps are invisible, so GAP? may be covered there.{C['0']}")
+    if a.csv:
+        with open(a.csv, "w", newline="") as f:
+            wr = csv.DictWriter(f, fieldnames=["repo", "category", "check", "triggers", "blocking", "where", "source"])
+            wr.writeheader()
+            wr.writerows(rows)
+        print(f"CSV: {a.csv} ({len(rows)} rows)")
+    print(f"{C['dim']}{gh.calls} GitHub API call(s){C['0']}")
+    return rc
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

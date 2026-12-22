@@ -35,7 +35,7 @@ The config file is read two ways, and both must keep working:
 
 `tools/bin/_tf.py` holds the shared terraform helpers (`tf_env`, `tf_init`, `run`, `live_tag`, `needs_image`, `first_error`, `env_of`): git settings for pinned modules (SSH or `gh`), `core.longpaths`, the terraform binary (tfenv on Windows) and an out-of-repo `TF_DATA_DIR`. `tf-plan-many` and `drift-triage` use it; put new terraform-running code there too.
 
-`pr-status` and `git-prune-merged` work from git alone and don't read the config. They act on the current repo, or on `--repo` for `pr-status`.
+`pr-status` and `git-prune-merged` work from git alone and don't read the config. They act on the current repo, or on `--repo` for `pr-status`. `branch-cleanup` and `repo-checks` work on GitHub through the REST API (`repo-checks --local` or a folder argument reads clones instead) and read the config (`GITHUB_ORG`, `REPO_GLOB`) only when called without repo arguments. `tools/bin/_gh.py` holds their helpers (`token`, `client`, `GitHub.get/pages/delete`, `org_repos`, `parse_slug`, `owner_repo`, `default_branch`); `repo-checks` also needs PyYAML.
 
 Config rules both loaders enforce: `KEY="value"` lines only; `{env}` in `*_PATTERN` values is filled in with the environment name; per-environment keys are named `KEY_<env>`; `~` and `$HOME` are expanded; `$(...)` and backticks are refused. `ENVS` sets which environment names are valid. A missing config or missing key means exit 2.
 
@@ -45,7 +45,7 @@ Conventions:
 - Scripts that change things are **dry run / read-only by default** and need an explicit flag (`--apply`, `--delete`, `--import`). Keep it that way for new scripts.
 - Every script supports `--help`. `cert-import` instead uses no arguments, `help` or `guide`.
 - `git-prune-merged` is run as the git subcommand `git prune-merged`. For its help, run `git-prune-merged --help`, because `git prune-merged --help` looks for a man page that doesn't exist.
-- Exit codes: 2 = config or usage error. `ecs-wait` uses 0 = healthy, 2 = tasks failing, 1 = timeout. The report scripts (`traffic-report`, `db-activity`, `app-attacks`) use 0 = nothing unusual, 1 = no data, 2 = something flagged or a source unreadable; `api-endpoints` and `logs-csv` use 2 = some environment or query failed. Each `--help` states its codes.
+- Exit codes: 2 = config or usage error. `ecs-wait` uses 0 = healthy, 2 = tasks failing, 1 = timeout. The report scripts (`traffic-report`, `db-activity`, `app-attacks`) use 0 = nothing unusual, 1 = no data, 2 = something flagged or a source unreadable; `api-endpoints` and `logs-csv` use 2 = some environment or query failed. `repo-checks` uses 1 = a GAP found; `branch-cleanup` 1 = DELETE or REVIEW branches found. Each `--help` states its codes.
 
 `tools/systemd/` holds reference copies of the `daily-brief` user timer (weekdays 09:00; the time zone is set only in the live copy), which runs `daily-brief-save`. The live copies are in `~/.config/systemd/user/`. After changing them, run `systemctl --user daemon-reload`.
 
@@ -61,5 +61,5 @@ WORKBENCH_CONFIG=tools/config.example.env <script> …  # run against placeholde
 daily-brief --no-aws ; cert-import list                 # smoke tests that don't call AWS
 ```
 
-Runtime needs: bash, Python 3.9+ with `boto3`, AWS CLI v2 with SSO profiles, git, terraform (`plan-service`), openssl (`cert-import`), and optionally gitleaks (`pr-status`).
+Runtime needs: bash, Python 3.9+ with `boto3` (and PyYAML for `repo-checks`), AWS CLI v2 with SSO profiles, git, terraform (`plan-service`), openssl (`cert-import`), and optionally gitleaks (`pr-status`).
  

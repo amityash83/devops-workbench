@@ -1,0 +1,323 @@
+#!/usr/bin/python3 -I
+"""branch-cleanup: every branch of a GitHub repo, and which are safe to delete. Works on GitHub
+itself through the API: no clone needed, nothing local is read or changed.
+
+  branch-cleanup                              # every repo of GITHUB_ORG matching REPO_GLOB (config)
+  branch-cleanup owner/repo [owner/repo ...]  # given repos (a github.com URL or a clone folder works too)
+  branch-cleanup --org my-org --match '*api*'
+  branch-cleanup owner/repo --stale-days 60 --author my-login
+  branch-cleanup --csv branches.csv
+  branch-cleanup owner/repo --delete          # delete the DELETE branches on GitHub (asks first)
+  branch-cleanup owner/repo --delete --yes    # ... without asking
+
+Verdict per branch:
+  DELETE  its work is already in a long-lived branch: merged (no commits that branch lacks), its
+          content is already there (squash / rebase merge: every file it changed is identical in the
+          long-lived branch), or its PR was merged and no commits were added after. No open PR.
+          A branch with no commits of its own whose tip is under 7 days old is REVIEW instead.
+  REVIEW  not merged and idle longer than --stale-days (90), PR closed without merging, or commits
+          added after its PR was merged. Look first; delete by hand on GitHub if it can go.
+  KEEP    default / long-lived / protected branch, open PR, or recent unmerged work.
+
+Long-lived (never deleted; the merge targets checked): the repo's default branch and main, master,
+dev, develop, staging, stage, preprod, prod, production, demo, qa, uat, plus --protect REGEX.
+
+Token: GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE. Report: read access to contents, metadata and pull
+requests. --delete: contents write. Without a token only public repos work (60 calls/hour).
+About 1-4 API calls per branch.
+
+Config (only without repo arguments): GITHUB_ORG, REPO_GLOB.
+Exit: 0 nothing to clean up, 1 DELETE or REVIEW branches found, 2 usage / config error or a repo unreadable.
+"""
+import argparse
+import csv
+import datetime as dt
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import _gh  # noqa: E402
+from _gh import q  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+LONG_LIVED = {"main", "master", "dev", "develop", "staging", "stage", "preprod", "prod", "production", "demo", "qa", "uat"}
+COLOR = {"DELETE": C["bad"], "REVIEW": C["warn"], "KEEP": C["ok"]}
+ORDER = {"DELETE": 0, "REVIEW": 1, "KEEP": 2}
+
+
+def ts(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00")) if s else None
+
+
+class Repo:
+    def __init__(self, gh, slug):
+        self.gh, self.slug = gh, slug
+        self.trees = {}
+
+    def tree(self, branch):
+        """path -> blob sha of a branch (None if GitHub truncated it)."""
+        if branch not in self.trees:
+            d, _ = self.gh.get(f"repos/{self.slug}/git/trees/{q(branch)}?recursive=1")
+            self.trees[branch] = None if not d or d.get("truncated") else \
+                {e["path"]: e["sha"] for e in d.get("tree", []) if e.get("type") == "blob"}
+        return self.trees[branch]
+
+    def compare(self, base, branch):
+        d, _ = self.gh.get(f"repos/{self.slug}/compare/{q(base)}...{q(branch)}")
+        return d
+
+    def content_in(self, cmp, base):
+        """True if every file the branch changed (since the merge base) is identical in base."""
+        files = cmp.get("files")
+        if not files or len(files) >= 300:
+            return False
+        t = self.tree(base)
+        if t is None:
+            return False
+        for f in files:
+            if f["status"] == "removed":
+                if f["filename"] in t:
+                    return False
+            elif t.get(f["filename"]) != f.get("sha"):
+                return False
+            if f["status"] == "renamed" and f.get("previous_filename") in t:
+                return False
+        return True
+
+
+def analyse(gh, slug, a):
+    info, _ = gh.get(f"repos/{slug}")
+    if not info:
+        print(f"\n{C['bad']}{slug}: not readable ({gh.last_error}){C['0']}")
+        return None
+    default = info["default_branch"]
+    branches, _ = gh.pages(f"repos/{slug}/branches", limit=30)
+    if branches is None:
+        print(f"\n{C['bad']}{slug}: branches not readable ({gh.last_error}){C['0']}")
+        return None
+    names = {b["name"] for b in branches}
+    bases = [default] + sorted((LONG_LIVED & names) - {default})
+    protect = re.compile(a.protect) if a.protect else None
+
+    opened, _ = gh.pages(f"repos/{slug}/pulls?state=open", limit=10)
+    closed, _ = gh.pages(f"repos/{slug}/pulls?state=closed&sort=updated&direction=desc", limit=a.pr_pages)
+    own = lambda p: ((p.get("head") or {}).get("repo") or {}).get("full_name") == slug  # noqa: E731
+    open_pr = {p["head"]["ref"]: p for p in opened or [] if own(p)}
+    closed_pr = {}
+    for p in closed or []:
+        if own(p):
+            closed_pr.setdefault(p["head"]["ref"], p)
+
+    repo, now, rows = Repo(gh, slug), dt.datetime.now(dt.timezone.utc), []
+    for b in branches:
+        name, sha = b["name"], b["commit"]["sha"]
+        row = {"repo": slug, "branch": name, "verdict": "", "reason": "", "pr": "", "last_commit": "",
+               "days": "", "author": "", "ahead": "", "behind": "", "sha": sha}
+        pr = open_pr.get(name) or closed_pr.get(name)
+        if pr:
+            row["pr"] = f"#{pr['number']} " + ("open" if pr["state"] == "open" else "merged" if pr.get("merged_at") else "closed")
+
+        if name == default or name in LONG_LIVED or b.get("protected") or (protect and protect.search(name)):
+            row["verdict"], row["reason"] = "KEEP", "default / long-lived / protected" + (" (GitHub)" if b.get("protected") else "")
+            if not a.all:
+                rows.append(row)
+                continue
+        cmp = repo.compare(default, name)
+        if not cmp:
+            row["verdict"], row["reason"] = "REVIEW", f"compare failed: {gh.last_error}"
+            rows.append(row)
+            continue
+        ahead, behind = cmp.get("ahead_by", 0), cmp.get("behind_by", 0)
+        commits = cmp.get("commits") or []
+        tip = commits[-1] if ahead and ahead <= len(commits) else cmp.get("merge_base_commit") if not ahead else None
+        if tip is None:
+            tip, _ = gh.get(f"repos/{slug}/commits/{sha}")
+        c = (tip or {}).get("commit") or {}
+        when = ts((c.get("committer") or {}).get("date"))
+        login = ((tip or {}).get("author") or {}).get("login") or ""
+        days = (now - when).days if when else 0
+        row.update(last_commit=when.strftime("%Y-%m-%d") if when else "?", days=days, ahead=ahead, behind=behind,
+                   author=login or (c.get("author") or {}).get("name", ""))
+        if a.author and a.author.lower() not in (login.lower(), row["author"].lower()):
+            continue
+        if row["verdict"]:          # long-lived, listed with --all
+            rows.append(row)
+            continue
+        if name in open_pr:
+            row["verdict"], row["reason"] = "KEEP", f"open PR #{open_pr[name]['number']}"
+            rows.append(row)
+            continue
+
+        cpr = closed_pr.get(name)
+        pr_merged = bool(cpr and cpr.get("merged_at") and cpr["head"]["sha"] == sha)
+        where, how = (default, "merged") if ahead == 0 else (None, None)
+        if not where and repo.content_in(cmp, default):
+            where, how = default, "content already"
+        if not where and not pr_merged:
+            for base in bases[1:]:
+                cb = repo.compare(base, name)
+                if cb and cb.get("ahead_by") == 0:
+                    where, how = base, "merged"
+                elif cb and repo.content_in(cb, base):
+                    where, how = base, "content already"
+                if where:
+                    break
+
+        if where and how == "merged" and days <= 7 and not pr_merged:
+            row["verdict"], row["reason"] = "REVIEW", f"no commits of its own, tip {days}d old: new branch, or merged recently?"
+        elif where:
+            row["verdict"], row["reason"] = "DELETE", f"{how} in {where}"
+        elif pr_merged:
+            row["verdict"], row["reason"] = "DELETE", f"PR #{cpr['number']} merged into {cpr['base']['ref']}"
+        elif cpr and cpr.get("merged_at"):
+            row["verdict"], row["reason"] = "REVIEW", f"PR #{cpr['number']} merged, commits added after it"
+        elif cpr:
+            row["verdict"], row["reason"] = "REVIEW", f"PR #{cpr['number']} closed without merging"
+        elif days > a.stale_days:
+            row["verdict"], row["reason"] = "REVIEW", f"stale: {ahead} commit(s) not in {default}, idle {days} days"
+        else:
+            row["verdict"], row["reason"] = "KEEP", f"active: {ahead} commit(s) not in {default}"
+        rows.append(row)
+
+    # ------------------------------------------------------------ print
+    flags = " · archived (read-only, nothing can be deleted)" if info.get("archived") else ""
+    print(f"\n{C['b']}{slug}{C['0']}  {C['dim']}default {default} · merge targets: {', '.join(bases)} · "
+          f"{len(branches)} branch(es){' · author ' + a.author if a.author else ''}{flags}{C['0']}")
+    rows.sort(key=lambda x: (ORDER[x["verdict"]], -(x["days"] if isinstance(x["days"], int) else 0), x["branch"]))
+    shown = [x for x in rows if a.all or not x["reason"].startswith("default / long-lived")]
+    w = min(max([len(x["branch"]) for x in shown] + [10]), 60)
+    for x in shown:
+        br = x["branch"] if len(x["branch"]) <= w else x["branch"][:w - 1] + "…"
+        extra = f"  {x['pr']}" if x["pr"] and x["pr"].split()[0] not in x["reason"] else ""
+        print(f"  {COLOR[x['verdict']]}{x['verdict']:<6}{C['0']} {br:<{w}} {x['last_commit']:<10} {str(x['days']):>4}d  "
+              f"{str(x['author'])[:18]:<18} +{str(x['ahead']):<4} -{str(x['behind']):<5} {x['reason']}{C['dim']}{extra}{C['0']}")
+    cnt = {v: sum(1 for x in rows if x["verdict"] == v) for v in ORDER}
+    print(f"  {C['b']}{cnt['DELETE']} to delete, {cnt['REVIEW']} to review, {cnt['KEEP']} to keep{C['0']}"
+          f"{C['dim']}  (+N = commits not in {default}, -N = behind it){C['0']}")
+    return {"slug": slug, "rows": rows, "archived": info.get("archived")}
+
+
+def delete(gh, res, a):
+    doomed = [x for x in res["rows"] if x["verdict"] == "DELETE"]
+    if not doomed or res["archived"]:
+        return 0
+    print(f"\n{C['b']}{res['slug']}: delete {len(doomed)} branch(es) on GitHub{C['0']}")
+    for x in doomed:
+        print(f"  {x['branch']}  ({x['reason']})")
+    if not a.yes:
+        if not sys.stdin.isatty():
+            print("  not a terminal: add --yes to delete without asking", file=sys.stderr)
+            return 2
+        if input(f"  Type 'delete' to delete these {len(doomed)} branches in {res['slug']}: ").strip() != "delete":
+            print("  skipped")
+            return 0
+    rc = 0
+    for x in doomed:
+        # only if the branch still points at the commit that was checked
+        cur, _ = gh.get(f"repos/{res['slug']}/git/ref/heads/{q(x['branch'])}")
+        if not cur or cur.get("object", {}).get("sha") != x["sha"]:
+            print(f"  {C['warn']}skipped{C['0']} {x['branch']} (moved or gone since the check)")
+            continue
+        _, st = gh.delete(f"repos/{res['slug']}/git/refs/heads/{q(x['branch'])}")
+        if st == 204:
+            print(f"  {C['ok']}deleted{C['0']} {x['branch']}")
+        else:
+            rc = 2
+            print(f"  {C['bad']}failed{C['0']}  {x['branch']}: {gh.last_error}")
+    return rc
+
+
+def pick(gh, a):
+    if a.repos:
+        out = []
+        for r in a.repos:
+            s = _gh.parse_slug(r)
+            if not s:
+                print(f"branch-cleanup: '{r}' is not owner/repo, a github.com URL or a GitHub clone", file=sys.stderr)
+                sys.exit(2)
+            out.append(s)
+        return out
+    org, pat = a.org, a.match
+    if not org or not pat:
+        from _cfg import cfg
+        org = org or cfg.get("GITHUB_ORG")
+        pat = pat or cfg.get("REPO_GLOB")
+    repos, problem = _gh.org_repos(gh, org, pat)
+    if problem:
+        print(f"{C['bad']}{problem}{C['0']}", file=sys.stderr)
+        sys.exit(2)
+    if not repos and not gh.tok:
+        print(f"{C['bad']}{org}/{pat}: no repos visible without a token (private repos need GH_TOKEN / GITHUB_TOKEN_FILE){C['0']}", file=sys.stderr)
+        sys.exit(2)
+    print(f"{C['dim']}{org}/{pat}: {len(repos)} repo(s){C['0']}")
+    return [r["full_name"] for r in repos]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("repos", nargs="*", help="owner/repo (default: GITHUB_ORG repos matching REPO_GLOB)")
+    ap.add_argument("--org", help="GitHub org (default GITHUB_ORG)")
+    ap.add_argument("--match", metavar="GLOB", help="repo name glob (default REPO_GLOB)")
+    ap.add_argument("--stale-days", type=int, default=90, help="unmerged and idle longer than this = REVIEW (90)")
+    ap.add_argument("--protect", metavar="REGEX", help="extra branch names never to delete, e.g. '^release/'")
+    ap.add_argument("--author", metavar="LOGIN", help="only branches whose last commit is by this login or name")
+    ap.add_argument("--all", action="store_true", help="also list (and compare) the long-lived branches")
+    ap.add_argument("--pr-pages", type=int, default=20, help="closed PRs read, in pages of 100 (20)")
+    ap.add_argument("--csv", metavar="FILE", help="write every branch with its verdict")
+    ap.add_argument("--delete", action="store_true", help="delete the DELETE branches on GitHub")
+    ap.add_argument("--yes", action="store_true", help="with --delete: don't ask")
+    a = ap.parse_args()
+    if a.yes and not a.delete:
+        ap.error("--yes only goes with --delete")
+    if a.protect:
+        try:
+            re.compile(a.protect)
+        except re.error as e:
+            ap.error(f"--protect: {e}")
+
+    gh, note = _gh.client("branch-cleanup")
+    if note:
+        print(f"{C['warn']}{note}{C['0']}")
+    if a.delete and not gh.tok:
+        ap.error("--delete needs a token with contents write access")
+
+    rc, results = 0, []
+    for slug in pick(gh, a):
+        res = analyse(gh, slug, a)
+        if res is None:
+            rc = 2
+            continue
+        results.append(res)
+        if rc == 0 and any(x["verdict"] in ("DELETE", "REVIEW") for x in res["rows"]):
+            rc = 1
+
+    if len(results) > 1:
+        tot = {v: sum(1 for r in results for x in r["rows"] if x["verdict"] == v) for v in ORDER}
+        print(f"\n{C['b']}All repos: {tot['DELETE']} to delete, {tot['REVIEW']} to review, {tot['KEEP']} to keep{C['0']}")
+    if a.csv:
+        cols = ["repo", "branch", "verdict", "reason", "pr", "last_commit", "days", "author", "ahead", "behind"]
+        with open(a.csv, "w", newline="") as f:
+            wr = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+            wr.writeheader()
+            for r in results:
+                wr.writerows(r["rows"])
+        print(f"CSV: {a.csv}")
+    if a.delete:
+        for r in results:
+            if delete(gh, r, a) == 2:
+                rc = 2
+    elif any(x["verdict"] == "DELETE" for r in results for x in r["rows"]):
+        print(f"{C['dim']}Report only. --delete removes the DELETE branches on GitHub (asks first).{C['0']}")
+    print(f"{C['dim']}{gh.calls} API call(s){C['0']}")
+    return rc
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
