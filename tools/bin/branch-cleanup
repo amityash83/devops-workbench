@@ -2,7 +2,7 @@
 """branch-cleanup: every branch of a GitHub repo, and which are safe to delete. Works on GitHub
 itself through the API: no clone needed, nothing local is read or changed.
 
-  branch-cleanup                              # every repo of GITHUB_ORG matching REPO_GLOB (config)
+  branch-cleanup                              # repos in REPOS / REPOS_FILE, else GITHUB_ORG + REPO_GLOB (config)
   branch-cleanup owner/repo [owner/repo ...]  # given repos (a github.com URL or a clone folder works too)
   branch-cleanup --org my-org --match '*api*'
   branch-cleanup owner/repo --stale-days 60 --author my-login
@@ -26,7 +26,8 @@ Token: GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE. Report: read access to conte
 requests. --delete: contents write. Without a token only public repos work (60 calls/hour).
 About 1-4 API calls per branch.
 
-Config (only without repo arguments): GITHUB_ORG, REPO_GLOB.
+Which repos, without arguments: REPOS (space-separated owner/repo) and/or REPOS_FILE (one per line,
+# comments) in the config; if neither is set, GITHUB_ORG repos matching REPO_GLOB.
 Exit: 0 nothing to clean up, 1 DELETE or REVIEW branches found, 2 usage / config error or a repo unreadable.
 """
 import argparse
@@ -242,6 +243,19 @@ def pick(gh, a):
             out.append(s)
         return out
     org, pat = a.org, a.match
+    if not org and not pat:
+        from _cfg import cfg
+        listed = _gh.config_repo_list(cfg)
+        if listed:
+            out = []
+            for r in listed:
+                sl = _gh.parse_slug(r)
+                if not sl:
+                    print(f"branch-cleanup: REPOS / REPOS_FILE entry '{r}' is not owner/repo or a GitHub clone", file=sys.stderr)
+                    sys.exit(2)
+                out.append(sl)
+            print(f"{C['dim']}repo list from config: {len(out)} repo(s){C['0']}")
+            return out
     if not org or not pat:
         from _cfg import cfg
         org = org or cfg.get("GITHUB_ORG")

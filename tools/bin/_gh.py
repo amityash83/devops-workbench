@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,7 +68,10 @@ def token():
         return None, None
     if os.stat(f).st_mode & 0o077:
         return None, f"{f} is readable by others: chmod 600 {f}"
-    return open(f).read().strip(), None
+    t = open(f).read().strip()
+    if not t:
+        return None, f"{f} is empty: paste the token into it (one line)"
+    return t, None
 
 
 class GitHub:
@@ -159,3 +163,19 @@ def org_repos(gh, org, pattern):
         return [], f"listing {org} repos: {gh.last_error}"
     found = sorted((r for r in items if fnmatch.fnmatch(r["name"], pattern)), key=lambda r: r["name"])
     return found, None
+
+
+def config_repo_list(cfg):
+    """Repos listed in the config: REPOS (space / comma separated) plus REPOS_FILE (one per line, # comments)."""
+    out = [x for x in re.split(r"[\s,]+", cfg.raw.get("REPOS", "")) if x]
+    f = cfg.get("REPOS_FILE", "") if cfg.raw.get("REPOS_FILE") else ""
+    if f:
+        if not os.path.isfile(f):
+            print(f"workbench config: REPOS_FILE {f} not found", file=sys.stderr)
+            sys.exit(2)
+        for line in open(f):
+            line = line.split("#", 1)[0].strip()
+            if line:
+                out.append(line)
+    seen = set()
+    return [x for x in out if not (x.lower() in seen or seen.add(x.lower()))]

@@ -7,7 +7,8 @@ configurations, org rulesets and the workflows they require, GitHub Apps install
   repo-checks --local                  # the same, from the clones in REPOS_DIR (+ IAC_REPO)
   repo-checks owner/repo [owner/repo]  # given repos on GitHub (a clone folder is read locally)
   repo-checks --ref preprod            # read another branch than the default
-  repo-checks --csv checks.csv         # also one CSV row per repo x check
+  repo-checks --csv checks.csv         # also as CSV: repo, area, tool, what it does, runs when, ... (gaps too)
+  repo-checks --md checks.md           # also as Markdown: summary matrix + one table per repo
 
 1. Workflows (.github/workflows/* on the branch): triggers (PR, push, schedule, manual), every step's
    action and commands, `npm run <x>` expanded from package.json, repo scripts the steps call,
@@ -31,7 +32,9 @@ checks, commit statuses, code scanning alerts, secret scanning alerts, Dependabo
 administration (branch protection, security configuration). Missing permissions show as "unknown".
 Classic token: repo + security_events (authorised for SSO if the org uses it).
 
-Config (only without repo arguments): GITHUB_ORG, REPO_GLOB, REPOS_DIR, IAC_REPO.
+Which repos, without repo arguments: REPOS (space-separated owner/repo or folders) and/or REPOS_FILE
+(one per line, # comments) in the config; if neither is set, GITHUB_ORG repos matching REPO_GLOB (+ IAC_REPO).
+With --local or no token, owner/repo entries are read from their clone in REPOS_DIR.
 Exit: 0 no gaps, 1 at least one GAP or GAP?, 2 usage / config error or a repo could not be read.
 """
 import argparse
@@ -695,6 +698,232 @@ def github_evidence(gh, slug, branch):
     return ev
 
 
+# ---------------------------------------------------------------- report wording (CSV / Markdown)
+AREA = {  # category -> (area name, what the area protects against)
+    "secrets": ("Secret scanning", "Finds passwords, keys and tokens committed to the code"),
+    "sast": ("Code scanning (SAST)", "Finds security bugs in the source code (injection, unsafe calls, ...)"),
+    "deps": ("Dependency scanning (SCA)", "Finds known vulnerabilities in third-party libraries; keeps them updated"),
+    "iac": ("Infrastructure-as-code scanning", "Finds insecure cloud settings in Terraform before they are applied"),
+    "image": ("Container image scanning", "Finds vulnerable OS packages and libraries inside the Docker image"),
+    "policy": ("Policy / compliance", "Checks changes against company security or compliance rules"),
+    "lint": ("Lint / format / type checks", "Keeps code consistent and catches mistakes before review"),
+    "test": ("Automated tests", "Runs the test suite so a change cannot break existing behaviour unnoticed"),
+    "pr": ("Pull request rules", "Enforces PR conventions (title format, ...)"),
+    "review": ("Review aids", "Shows reviewers what a change will do"),
+}
+OS, GH, COM, ORG = "Open source", "GitHub native", "Commercial", "Company / org-provided"
+TOOL_INFO = {  # check name -> (what the tool does, tool type)
+    "gitleaks": ("Scans commits for secrets (keys, tokens, passwords)", OS),
+    "TruffleHog": ("Scans commits for secrets and checks if they are live", OS),
+    "detect-secrets": ("Blocks new secrets from being committed", OS),
+    "GitGuardian": ("Secret detection service reporting on each PR", COM),
+    "GitHub secret scanning": ("GitHub scans every push for known secret formats and raises alerts", GH),
+    "Push protection": ("GitHub blocks a push that contains a known secret", GH),
+    "CodeQL": ("GitHub's code analysis engine; finds security bugs in source code", GH),
+    "CodeQL default setup": ("CodeQL switched on in settings: scans PRs, pushes and weekly", GH),
+    "Semgrep": ("Pattern-based code scanner for security bugs", OS),
+    "SonarQube / SonarCloud": ("Code quality and security analysis (bugs, vulnerabilities, smells, coverage)", COM),
+    "Bandit": ("Python security linter", OS),
+    "gosec": ("Go security linter", OS),
+    "Checkmarx": ("Static application security testing", COM),
+    "Veracode": ("Static application security testing", COM),
+    "Snyk Code": ("Static code security analysis", COM),
+    "Dependency review": ("Blocks PRs that add dependencies with known vulnerabilities", GH),
+    "Socket": ("Flags risky or malicious new packages in PRs", COM),
+    "Snyk": ("Finds vulnerable dependencies", COM),
+    "npm audit": ("Checks npm packages against the vulnerability database", OS),
+    "pip-audit": ("Checks Python packages against the vulnerability database", OS),
+    "Safety": ("Checks Python packages against a vulnerability database", OS),
+    "OSV-Scanner": ("Checks dependencies against the OSV vulnerability database", OS),
+    "OWASP Dependency-Check": ("Finds dependencies with known CVEs", OS),
+    "Mend / WhiteSource": ("Dependency vulnerability and licence scanning", COM),
+    "Black Duck": ("Dependency vulnerability and licence scanning", COM),
+    "Dependabot version updates": ("Opens PRs to update outdated dependencies on a schedule", GH),
+    "Dependabot alerts": ("GitHub alerts on dependencies with known vulnerabilities", GH),
+    "Renovate": ("Opens PRs to update outdated dependencies", OS),
+    "Trivy (fs)": ("Scans the repo's dependency files for known vulnerabilities", OS),
+    "Trivy (config)": ("Scans Terraform / Docker / Kubernetes files for insecure settings", OS),
+    "Trivy (image)": ("Scans the built container image for vulnerable packages", OS),
+    "Checkov": ("Scans Terraform and other IaC for insecure settings", OS),
+    "tfsec": ("Scans Terraform for insecure settings", OS),
+    "KICS": ("Scans IaC for insecure settings", OS),
+    "Terrascan": ("Scans IaC for policy violations", OS),
+    "Grype / Anchore": ("Scans container images for vulnerabilities", OS),
+    "Docker Scout": ("Scans container images for vulnerabilities", COM),
+    "Prisma Cloud (twistcli)": ("Scans container images against company policy", COM),
+    "Wiz": ("Cloud security scanner (images, IaC, secrets)", COM),
+    "ECR image scan": ("AWS ECR scans the pushed image for vulnerabilities", "AWS native"),
+    "Conftest / OPA": ("Tests Terraform plans / configs against policy rules (Rego)", OS),
+    "AppSec policy-as-code": ("Company AppSec compliance check (policy-as-code action)", ORG),
+    "terraform fmt": ("Checks Terraform files are formatted", OS),
+    "terraform validate": ("Checks Terraform syntax and references", OS),
+    "TFLint": ("Terraform linter: provider errors, deprecated syntax, best practice", OS),
+    "ESLint": ("JavaScript / TypeScript linter", OS),
+    "Stylelint": ("CSS linter", OS),
+    "Prettier": ("Code formatter check", OS),
+    "TypeScript (tsc)": ("TypeScript type check", OS),
+    "Ruff": ("Python linter / formatter", OS),
+    "Flake8": ("Python linter", OS),
+    "Pylint": ("Python linter", OS),
+    "Black": ("Python formatter check", OS),
+    "isort": ("Python import order check", OS),
+    "mypy": ("Python type check", OS),
+    "Pyright": ("Python type check", OS),
+    "golangci-lint": ("Go linter", OS),
+    "ShellCheck": ("Shell script linter", OS),
+    "yamllint": ("YAML linter", OS),
+    "markdownlint": ("Markdown linter", OS),
+    "actionlint": ("GitHub Actions workflow linter", OS),
+    "Hadolint (Dockerfile)": ("Dockerfile linter", OS),
+    "pre-commit (in CI)": ("Runs the repo's pre-commit hooks in CI", OS),
+    "pytest": ("Python test runner", OS),
+    "Jest": ("JavaScript test runner", OS),
+    "Vitest": ("JavaScript / TypeScript unit test runner", OS),
+    "Playwright": ("Browser end-to-end tests", OS),
+    "Cypress": ("Browser end-to-end tests", OS),
+    "go test": ("Go test runner", OS),
+    "unittest": ("Python unit tests", OS),
+    "npm test (script)": ("Runs the package's test script", OS),
+    "Coverage upload": ("Uploads test coverage reports", COM),
+    "PR title rule": ("PR title must follow the agreed format (e.g. Conventional Commits)", "Custom"),
+    "terraform plan": ("Shows the infrastructure changes a PR will make", OS),
+}
+STATUS = {"yes": "Covered", "org": "Covered (org level)", "github": "Covered (seen on GitHub)",
+          "GAP": "GAP: needed, nothing found", "GAP?": "GAP?: nothing in workflows, GitHub side not checked",
+          "-": "Not applicable"}
+ICON = {"yes": "✅", "org": "🏢", "github": "✅", "GAP": "❌", "GAP?": "❓", "-": "➖"}
+SOURCE = {"ci": "Repo workflow", "config": "Repo config file", "org": "Org level (config / ruleset / required workflow)",
+          "github": "GitHub (seen running / switched on)"}
+
+
+def tool_info(check, cat):
+    if check in TOOL_INFO:
+        return TOOL_INFO[check]
+    return (f"{AREA.get(cat, (cat, ''))[0]} tool (reported to GitHub as '{check}')", "Other")
+
+
+def runs_when(trigs):
+    out, keys = [], {}
+    for t in trigs:
+        base, _, rest = t.partition("[")
+        rest = rest.rstrip("]")
+        bits = [x for x in rest.split("; ") if x and x != "paths"]
+        paths = " (only when matching files change)" if "paths" in rest else ""
+        on = f" to {bits[0]}" if bits else ""
+        txt = {"PR": f"Pull request{on}{paths}", "push": f"Push{on}{paths}", "schedule": "Scheduled",
+               "manual": "Manual run", "called": "When another workflow calls it", "merge-queue": "Merge queue",
+               "release": "On release", "after-workflow": "After another workflow",
+               "org-required": "Every PR (required by org ruleset)", "GitHub schedule": "GitHub schedule (Dependabot)",
+               "bot schedule": "Bot schedule"}.get(base, t)
+        key = txt.replace(paths, "") if paths else txt
+        if key in keys:                       # same trigger twice: keep the broader one (no paths filter)
+            if not paths:
+                out[keys[key]] = txt
+            continue
+        keys[key] = len(out)
+        out.append(txt)
+    return "; ".join(out)
+
+
+def item_status(m):
+    if m["source"] == "ci" and all(t.split("[")[0] in ("manual", "called") for t in m["trig"]):
+        return "Manual only (does not run automatically)"
+    return {"org": STATUS["org"], "github": STATUS["github"]}.get(m["source"], STATUS["yes"])
+
+
+def fails_build(m):
+    if m["source"] == "ci":
+        return "Yes" if m["blocking"] else "No (advisory)"
+    if m["source"] == "org" and any("ruleset" in t for t in m["trig"]):
+        return "Yes (ruleset)"
+    return "n/a"
+
+
+NEED_WHY = {"secrets": "every repo", "sast": "repo has application code", "deps": "repo has application code",
+            "iac": "repo has Terraform", "image": "repo builds a Docker image", "lint": "repo has code or Terraform",
+            "test": "repo has application code"}
+NA_WHY = {"sast": "no application code", "deps": "no application code", "iac": "no Terraform files",
+          "image": "no Dockerfile / image build", "lint": "no code", "test": "no application code",
+          "policy": "optional", "pr": "optional"}
+CSV_COLS = ["Repository", "Area", "Why it matters", "Tool", "What the tool does", "Tool type", "Status",
+            "Runs when", "Fails the build?", "Configured in", "Details"]
+
+
+def report_rows(rep):
+    out = []
+    for cat in CATS + ["review"]:
+        area, why = AREA[cat]
+        items = [it for it in rep["items"] if it["cat"] == cat]
+        st = rep["status"].get(cat, "-")
+        for it in items:
+            what, typ = tool_info(it["check"], cat)
+            out.append({"Repository": rep["repo"], "Area": area, "Why it matters": why, "Tool": it["check"],
+                        "What the tool does": what, "Tool type": typ, "Status": item_status(it["m"]),
+                        "Runs when": runs_when(it["m"]["trig"]), "Fails the build?": fails_build(it["m"]),
+                        "Configured in": SOURCE.get(it["m"]["source"], it["m"]["source"]),
+                        "Details": " | ".join(it["m"]["where"])})
+        if not items and cat in CATS:
+            out.append({"Repository": rep["repo"], "Area": area, "Why it matters": why, "Tool": "(none)",
+                        "What the tool does": "", "Tool type": "", "Status": STATUS[st], "Runs when": "",
+                        "Fails the build?": "", "Configured in": "",
+                        "Details": ("Needed: " + NEED_WHY.get(cat, "")) if st.startswith("GAP") else NA_WHY.get(cat, "")})
+    return out
+
+
+def write_csv(reports, path):
+    rows = [r for rep in reports for r in report_rows(rep)]
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:   # BOM: Excel opens UTF-8 correctly
+        wr = csv.DictWriter(f, fieldnames=CSV_COLS)
+        wr.writeheader()
+        wr.writerows(rows)
+    return len(rows)
+
+
+def md(x):
+    return str(x).replace("|", "\\|").replace("\n", " ")
+
+
+def write_md(reports, path, meta):
+    L = ["# Security and quality checks per repository", "",
+         f"*Generated {dt.datetime.now().strftime('%Y-%m-%d %H:%M')} by `repo-checks` · {meta}*", "",
+         "**Legend:** ✅ covered in the repo or seen running on GitHub · 🏢 covered at org level "
+         "(org security configuration, org ruleset, org-required workflow) · ❌ gap: needed, nothing found · "
+         "❓ nothing in the repo's workflows and the GitHub side was not checked · ➖ not applicable", "",
+         "## Summary", "",
+         "| Repository | " + " | ".join(AREA[c][0] for c in CATS) + " |",
+         "|---|" + "---|" * len(CATS)]
+    for rep in reports:
+        cells = []
+        for c in CATS:
+            st = rep["status"][c]
+            tools = sorted({it["check"] for it in rep["items"] if it["cat"] == c})
+            label = ", ".join(tools[:3]) + (" …" if len(tools) > 3 else "")
+            cells.append(f"{ICON[st]} {md(label)}" if tools else f"{ICON[st]}" + (" gap" if st.startswith("GAP") else ""))
+        L.append(f"| {md(rep['name'])} | " + " | ".join(cells) + " |")
+    L += ["", "## What each area means", "", "| Area | Why it matters |", "|---|---|"]
+    L += [f"| {a} | {w} |" for c, (a, w) in AREA.items() if c != "review"]
+    for rep in reports:
+        L += ["", f"## {md(rep['name'])}", "",
+              f"`{rep['repo']}` · branch read: `{rep['branch']}` · contains: {rep['has']}", "",
+              "| Area | Tool | What the tool does | Tool type | Runs when | Fails the build? | Configured in | Details |",
+              "|---|---|---|---|---|---|---|---|"]
+        for r in report_rows(rep):
+            if r["Status"] == STATUS["-"]:
+                continue
+            tool = r["Tool"] if r["Tool"] != "(none)" else ("**❌ GAP**" if r["Status"].startswith("GAP:") else "**❓ not verified**")
+            L.append("| " + " | ".join(md(v) for v in (r["Area"], tool, r["What the tool does"], r["Tool type"], r["Runs when"],
+                                                         r["Fails the build?"], r["Configured in"], r["Details"])) + " |")
+        if rep["gaps"]:
+            L += ["", "**Gaps:** " + ", ".join(AREA[g][0] for g in rep["gaps"])]
+        if rep["settings"]:
+            L += ["", "**GitHub settings (repo, org and enterprise level)**", "", "| Setting | Value |", "|---|---|"]
+            L += [f"| {md(k)} | {md(v)} |" for k, v in rep["settings"].items()]
+        if rep["observations"]:
+            L += ["", "**Other observations**", ""] + [f"- {md(o)}" for o in rep["observations"]]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(L) + "\n")
+
+
 # ---------------------------------------------------------------- main
 def targets(a, gh):
     """[(kind, value)] with kind 'local' (folder) or 'api' (owner/repo), and REPOS_DIR."""
@@ -714,6 +943,27 @@ def targets(a, gh):
         return out, rdir, None
     from _cfg import cfg
     rdir = cfg.get("REPOS_DIR", "~/code")
+    listed = _gh.config_repo_list(cfg)
+    if listed:
+        out, clones = [], None
+        for r in listed:
+            p = os.path.abspath(os.path.expanduser(r))
+            s = None if os.path.isdir(p) else _gh.parse_slug(r)
+            if os.path.isdir(p):
+                out.append(("local", p))
+            elif not s:
+                print(f"repo-checks: REPOS / REPOS_FILE entry '{r}' is neither a folder nor owner/repo", file=sys.stderr)
+                sys.exit(2)
+            elif a.local or not gh.tok:
+                if clones is None:
+                    clones = Sources(None, os.path.expanduser(rdir), True).clones()
+                if s.lower() in clones:
+                    out.append(("local", clones[s.lower()]))
+                else:
+                    print(f"repo-checks: {s}: no local clone in {rdir}" + ("" if a.local else " and no GitHub token"), file=sys.stderr)
+            else:
+                out.append(("api", s))
+        return out, rdir, f"repo list from config: {len(out)} of {len(listed)} repo(s)" + (" (local clones)" if a.local or not gh.tok else "")
     pat = cfg.get("REPO_GLOB", "")
     org = cfg.raw.get("GITHUB_ORG", "")
     if not pat:
@@ -748,7 +998,8 @@ def main():
     ap.add_argument("repos", nargs="*", help="owner/repo or a clone folder (default: GITHUB_ORG/REPO_GLOB on GitHub)")
     ap.add_argument("--ref", help="branch to read (default: the repo's default branch)")
     ap.add_argument("--local", action="store_true", help="without repo arguments: local clones in REPOS_DIR, not GitHub")
-    ap.add_argument("--csv", metavar="FILE", help="write one row per repo x check")
+    ap.add_argument("--csv", metavar="FILE", help="write the report as CSV: one row per repo x area x tool (gaps included)")
+    ap.add_argument("--md", metavar="FILE", help="write the report as Markdown tables (summary matrix + one table per repo)")
     ap.add_argument("--no-fetch", action="store_true", help="local clones: use what is already fetched")
     ap.add_argument("--no-github", action="store_true", help="skip the GitHub-side part (settings, results, apps)")
     ap.add_argument("--depth", type=int, default=4, help="how deep to follow reusable workflows / actions (4)")
@@ -764,7 +1015,7 @@ def main():
     checked_gh = bool(gh.tok) and not a.no_github
     res = Sources(gh, os.path.expanduser(rdir), prefer_local=any(k == "local" for k, _ in tlist))
 
-    rows, matrix, rc = [], [], 0
+    reports, matrix, rc = [], [], 0
     for kind_, val in tlist:
         fetched = ""
         if kind_ == "local":
@@ -863,6 +1114,9 @@ def main():
         print(f"\n{C['b']}{name}{C['0']}  {C['dim']}{slug or 'not on github.com'} · read {src.label} · "
               f"{len(wfs)} workflow(s) · has {', '.join(what) or 'no code'}{C['0']}{fetched}")
         tag = {"org": f" {C['ok']}[org]{C['0']}", "github": f" {C['ok']}[GitHub]{C['0']}"}
+        rep = {"name": name, "repo": slug or name, "branch": src.branch, "has": ", ".join(what) or "no code",
+               "status": status, "gaps": gaps, "items": [], "settings": (ev or {}).get("settings", {}), "observations": []}
+        reports.append(rep)
         for cat in CATS + ["review"]:
             items = sorted((k[1], v) for k, v in merged.items() if k[0] == cat)
             if not items and not status.get(cat, "").startswith("GAP"):
@@ -875,8 +1129,7 @@ def main():
                 nb = f" {C['warn']}(advisory: continue-on-error / || true, does not fail the run){C['0']}" if not m["blocking"] and m["source"] == "ci" else ""
                 manual = f" {C['warn']}(manual only){C['0']}" if m["source"] == "ci" and all(t.split("[")[0] in ("manual", "called") for t in m["trig"]) else ""
                 print(f"    {check:<28} {trig:<34} {C['dim']}{'; '.join(m['where'][:3])}{C['0']}{tag.get(m['source'], '')}{nb}{manual}")
-                rows.append({"repo": slug or name, "category": cat, "check": check, "triggers": trig,
-                             "where": " | ".join(m["where"]), "blocking": "yes" if m["blocking"] else "no", "source": m["source"]})
+                rep["items"].append({"cat": cat, "check": check, "m": m})
 
         ci_checks = {k[1] for k in merged}
         idle = [(c, n, f) for c, n, f in files["configs"] if n not in ci_checks]
@@ -886,6 +1139,19 @@ def main():
             print(f"    pre-commit hooks (local only unless CI runs them): {', '.join(files['precommit'])}")
         if idle:
             print("    configured but not seen running: " + ", ".join(f"{n} ({f})" for _, n, f in idle))
+        obs = rep["observations"]
+        obs.append(f"CODEOWNERS: {files['codeowners']}" if files["codeowners"] else "No CODEOWNERS file: no automatic reviewers")
+        if files["precommit"]:
+            obs.append(f"pre-commit hooks (run only on developer machines unless CI runs them): {', '.join(files['precommit'])}")
+        if idle:
+            obs.append("Configured but not seen running: " + ", ".join(f"{n} ({f})" for _, n, f in idle))
+        if sc.other_actions:
+            obs.append("Actions used but not looked into (check what they do): " + ", ".join(sorted(sc.other_actions)))
+        if sc.plain_pr_workflows:
+            obs.append("PR/push workflows with no known tool (custom checks): " + "; ".join(sc.plain_pr_workflows))
+        if ev and ev["apps"]:
+            obs.append("Other apps / statuses reporting checks: " + ", ".join(sorted(ev["apps"])))
+        obs.extend(sc.notes)
         if sc.other_actions:
             print(f"    actions not followed (check what they do): {', '.join(sorted(sc.other_actions))}")
         if sc.plain_pr_workflows:
@@ -924,11 +1190,12 @@ def main():
         print(f"\n{C['warn']}GitHub side not checked ({why}): org-level CodeQL, secret scanning, Dependabot alerts, org rulesets "
               f"and org-installed apps are invisible, so GAP? may be covered there.{C['0']}")
     if a.csv:
-        with open(a.csv, "w", newline="") as f:
-            wr = csv.DictWriter(f, fieldnames=["repo", "category", "check", "triggers", "blocking", "where", "source"])
-            wr.writeheader()
-            wr.writerows(rows)
-        print(f"CSV: {a.csv} ({len(rows)} rows)")
+        print(f"CSV: {a.csv} ({write_csv(reports, a.csv)} rows)")
+    if a.md:
+        meta = (f"GitHub side {'checked' if checked_gh else 'NOT checked (' + ('--no-github' if a.no_github else 'no token') + '): ❓ cells may be covered at org level'}"
+                f" · {len(reports)} repo(s)")
+        write_md(reports, a.md, meta)
+        print(f"Markdown: {a.md}")
     print(f"{C['dim']}{gh.calls} GitHub API call(s){C['0']}")
     return rc
 
