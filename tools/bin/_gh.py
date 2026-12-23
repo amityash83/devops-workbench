@@ -79,7 +79,7 @@ class GitHub:
     None and self.last_error holds GitHub's message. tok=None = unauthenticated (public repos, 60 calls/h)."""
 
     def __init__(self, tok, agent="workbench"):
-        self.tok, self.agent, self.last_error, self.calls = tok, agent, "", 0
+        self.tok, self.agent, self.last_error, self.last_link, self.calls = tok, agent, "", "", 0
 
     def request(self, method, path):
         url = path if path.startswith("https://") else f"https://api.github.com/{path.lstrip('/')}"
@@ -91,6 +91,7 @@ class GitHub:
             with urllib.request.urlopen(urllib.request.Request(url, headers=h, method=method), timeout=30) as r:
                 body = r.read()
                 self.last_error = ""
+                self.last_link = r.headers.get("Link") or ""
                 return (json.loads(body) if body else {}), r.status
         except urllib.error.HTTPError as e:
             try:
@@ -113,16 +114,19 @@ class GitHub:
 
     def pages(self, path, limit=10, key=None):
         """All items of a list endpoint (per_page=100), up to `limit` pages. Returns (items, status).
+        Follows the Link rel="next" header, so it works for page- and cursor-paginated endpoints.
         key: the list's field when the endpoint wraps it (e.g. "items" for search, "check_runs")."""
-        out, sep = [], "&" if "?" in path else "?"
-        for page in range(1, limit + 1):
-            data, st = self.get(f"{path}{sep}per_page=100&page={page}")
+        out, url = [], f"{path}{'&' if '?' in path else '?'}per_page=100"
+        for _ in range(limit):
+            self.last_link = ""
+            data, st = self.get(url)
             if data is None:
                 return (out, st) if out else (None, st)
-            data = data.get(key, []) if key else data
-            out.extend(data)
-            if len(data) < 100:
+            out.extend(data.get(key, []) if key else data)
+            m = re.search(r'<([^>]+)>;\s*rel="next"', self.last_link)
+            if not m:
                 break
+            url = m[1]
         return out, 200
 
 

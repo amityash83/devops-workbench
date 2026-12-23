@@ -7,6 +7,12 @@ configurations, org rulesets and the workflows they require, GitHub Apps install
   repo-checks --local                  # the same, from the clones in REPOS_DIR (+ IAC_REPO)
   repo-checks owner/repo [owner/repo]  # given repos on GitHub (a clone folder is read locally)
   repo-checks --ref preprod            # read another branch than the default
+  repo-checks --out ~/repo-report      # report.xlsx (Summary, Details, GitHub settings, Glossary sheets),
+                                       # summary.csv (repo x control: Yes/Partial/No/Not verified/N/A),
+                                       # details.csv, glossary.csv (what each column means), report.md
+  repo-checks --out DIR --formats xlsx # only some of them (xlsx, md, csv)
+  repo-checks --xlsx checks.xlsx       # just the Excel workbook
+  (REPORT_DIR / REPORT_FORMATS in the config: a plain `repo-checks` writes the files there; --no-report skips)
   repo-checks --csv checks.csv         # also as CSV: repo, area, tool, what it does, runs when, ... (gaps too)
   repo-checks --md checks.md           # also as Markdown: summary matrix + one table per repo
 
@@ -35,6 +41,7 @@ Classic token: repo + security_events (authorised for SSO if the org uses it).
 Which repos, without repo arguments: REPOS (space-separated owner/repo or folders) and/or REPOS_FILE
 (one per line, # comments) in the config; if neither is set, GITHUB_ORG repos matching REPO_GLOB (+ IAC_REPO).
 With --local or no token, owner/repo entries are read from their clone in REPOS_DIR.
+Token: GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE; with the GitHub CLI: GH_TOKEN=$(gh auth token) repo-checks ...
 Exit: 0 no gaps, 1 at least one GAP or GAP?, 2 usage / config error or a repo could not be read.
 """
 import argparse
@@ -543,6 +550,20 @@ def sev_counts(items, getter):
     return ", ".join(f"{k} {n[k]}" for k in sorted(n, key=lambda x: order.index(x) if x in order else 99))
 
 
+STALE_DAYS = 10  # code scanning results older than this don't count (default setup runs at least weekly)
+
+# GitHub language name -> (CodeQL language to report, default-setup names that cover it)
+CODEQL_LANG = {
+    "Python": ("python", {"python"}),
+    "JavaScript": ("javascript-typescript", {"javascript", "javascript-typescript", "typescript"}),
+    "TypeScript": ("javascript-typescript", {"javascript", "javascript-typescript", "typescript"}),
+    "Java": ("java-kotlin", {"java", "java-kotlin", "kotlin"}),
+    "Kotlin": ("java-kotlin", {"java", "java-kotlin", "kotlin"}),
+    "Go": ("go", {"go"}), "C#": ("csharp", {"csharp"}), "Ruby": ("ruby", {"ruby"}),
+    "C": ("c-cpp", {"c-cpp", "cpp"}), "C++": ("c-cpp", {"c-cpp", "cpp"}), "Swift": ("swift", {"swift"}),
+}
+
+
 def github_evidence(gh, slug, branch):
     """What GitHub itself says ran or is switched on, wherever it was set up (repo, org, enterprise).
     Returns {"settings": {label: value}, "hits": [...], "org_workflows": [(slug, path, ref)], "apps": set()}."""
@@ -586,8 +607,20 @@ def github_evidence(gh, slug, branch):
     d, st = gh.get(f"repos/{slug}/code-scanning/default-setup")
     if st == 200 and d:
         S["CodeQL default setup"] = d.get("state", "?") + (f" ({', '.join(d.get('languages') or [])}; {d.get('schedule') or 'no schedule'})" if d.get("state") == "configured" else "")
+        missed = []
+        if d.get("state") == "configured":
+            # default setup only scans the languages it picked; flag repo languages CodeQL supports but skips
+            langs, _ = gh.get(f"repos/{slug}/languages")
+            have = set(d.get("languages") or [])
+            for gl in sorted(langs or {}, key=lambda k: -(langs or {})[k]):
+                cq = CODEQL_LANG.get(gl)
+                if cq and not have & cq[1] and cq[0] not in missed:
+                    missed.append(cq[0])
+            if missed:
+                S["CodeQL languages not scanned"] = f"{', '.join(missed)} (in the repo, not in default setup)"
         if d.get("state") == "configured" and org_cfg.get("code_scanning_default_setup") != "enabled":
-            hit("sast", "CodeQL default setup", "GitHub (PR + push + weekly)", f"languages: {', '.join(d.get('languages') or [])}", "github")
+            hit("sast", "CodeQL default setup", "GitHub (PR + push + weekly)", f"languages: {', '.join(d.get('languages') or [])}"
+                + (f"; NOT scanning {', '.join(missed)}" if missed else ""), "github")
     else:
         S["CodeQL default setup"] = f"unknown ({gh.last_error})"
 
@@ -605,6 +638,10 @@ def github_evidence(gh, slug, branch):
             age = (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(t["last"].replace("Z", "+00:00"))).days if t["last"] else None
             refs = ", ".join(sorted(r for r in t["refs"] if r)[:3])
             parts.append(f"{name} (last {age}d ago)")
+            if age is not None and age > STALE_DAYS:
+                # old results only: the scan was switched off or its workflow removed - not coverage today
+                S[f"{name} results stopped"] = f"no result for {age} days ({t['n']} older analyses): not running any more?"
+                continue
             for cat, check in classify(name, "sast"):
                 hit(cat, check, f"code scanning results, last {age}d ago", f"{t['n']} recent analyses on {refs}", "github")
         S["code scanning results"] = ", ".join(parts)
@@ -879,6 +916,172 @@ def write_csv(reports, path):
     return len(rows)
 
 
+# ---------------------------------------------------------------- summary (one row per repo, one column per control)
+# (key, column heading, full name, what it checks, expected for, typical tools)
+CONTROLS = [
+    ("secrets", "Secret Scanning", "Secret scanning",
+     "Passwords, API keys and tokens committed to the code; push protection blocks them before they land",
+     "Every repo", "GitHub secret scanning + push protection, gitleaks, TruffleHog"),
+    ("sast", "SAST", "Static Application Security Testing",
+     "Security bugs in the code the team wrote (injection, unsafe calls, path traversal), for every language in the repo",
+     "Repos with application code", "CodeQL, Semgrep, SonarQube, Checkmarx"),
+    ("deps", "SCA", "Software Composition Analysis",
+     "Known vulnerabilities (CVEs) in third-party packages the code depends on",
+     "Repos with application code", "Dependabot alerts, pip-audit, npm audit, Snyk, dependency-review"),
+    ("iac", "IaC Scanning", "Infrastructure-as-Code security scanning",
+     "Insecure cloud settings in Terraform (open security groups, no encryption) before they are applied",
+     "Repos with Terraform", "Trivy config, Checkov, tfsec"),
+    ("image", "Container Scanning", "Container image vulnerability scanning",
+     "Vulnerable OS packages and libraries inside the built Docker image",
+     "Repos that build a Docker image", "Trivy image, ECR enhanced scanning (Inspector), Grype"),
+    ("policy", "Policy as Code", "Policy-as-code / compliance checks",
+     "Changes checked against company security or compliance rules",
+     "Optional (company standard)", "Conftest / OPA, company AppSec policy action"),
+    ("lint", "Linting", "Linting, formatting and type checks",
+     "Code style and simple mistakes caught automatically before review",
+     "Repos with code or Terraform", "Ruff, ESLint, tsc, TFLint, terraform fmt"),
+    ("test", "Automated Tests", "Automated tests in CI",
+     "The test suite runs on every change so existing behaviour cannot break unnoticed",
+     "Repos with application code", "pytest, Vitest, Jest"),
+    ("branch", "Branch Protection", "Branch protection / rulesets",
+     "Changes reach the default branch only through a reviewed pull request (at least one approval)",
+     "Every repo", "GitHub branch protection or rulesets"),
+]
+SUMMARY_VALUES = [
+    ("Yes", "In place: found in the repo's workflows or config, at org level, or seen running on GitHub"),
+    ("Partial", "In place but incomplete - the Notes column says what is missing"),
+    ("No", "Expected for this kind of repo and nothing found (GitHub side checked)"),
+    ("Not verified", "Nothing in the repo's workflows and the GitHub side was not checked (no token): may be on at org level"),
+    ("N/A", "Not expected for this kind of repo (e.g. no Dockerfile means no container scanning)"),
+]
+SUMMARY_ICON = {"Yes": "✅", "Partial": "⚠️", "No": "❌", "Not verified": "❓", "N/A": "➖"}
+
+
+def summarize(rep):
+    """{column: (value, note)} for the summary: Yes / Partial / No / Not verified / N/A per control."""
+    S, out = rep["settings"], {}
+    base = {"yes": "Yes", "org": "Yes", "github": "Yes", "GAP": "No", "GAP?": "Not verified", "-": "N/A"}
+    tools = lambda c: {it["check"] for it in rep["items"] if it["cat"] == c}  # noqa: E731
+    for key, col, *_ in CONTROLS:
+        note = ""
+        if key == "branch":
+            if not S or "branch protection" not in S:
+                v = "Not verified"
+            elif S["branch protection"].startswith("unknown"):
+                v, note = "Not verified", "branch protection not readable with this token"
+            else:
+                appr = int(S.get("required approvals", "0") or 0)
+                has = S["branch protection"].startswith("yes") or "rulesets:" in S["branch protection"]
+                v = "Yes" if appr >= 1 else "Partial" if has else "No"
+                note = "" if appr >= 1 else "rules exist but no approval required" if has else "no protection or ruleset on the default branch"
+            out[col] = (v, note)
+            continue
+        v = base[rep["status"].get(key, "-")]
+        t = tools(key)
+        if v == "Yes" and key == "secrets" and S.get("push protection") == "disabled":
+            v, note = "Partial", "push protection off"
+        if v == "Yes" and key == "sast":
+            stopped = [k.replace(" results stopped", "") for k in S if k.endswith("results stopped")]
+            if S.get("CodeQL languages not scanned"):
+                v, note = "Partial", "CodeQL does not scan " + S["CodeQL languages not scanned"].split(" (")[0]
+            elif stopped and not (t - {"CodeQL", "CodeQL default setup"}) and "CodeQL" in stopped \
+                    and not S.get("CodeQL default setup", "").startswith("configured") \
+                    and not any(it["m"]["source"] == "ci" for it in rep["items"] if it["cat"] == "sast"):
+                v, note = "Partial", "CodeQL required by a rule but no longer running"
+        if v == "Yes" and key == "deps" and "Dependabot alerts" not in t:
+            blocking = [it for it in rep["items"] if it["cat"] == "deps" and it["m"]["source"] == "ci" and it["m"]["blocking"]]
+            if not blocking:
+                v, note = "Partial", "only update PRs or advisory CI checks; no Dependabot alerts or failing check"
+        extra = [note] if note else []
+        if v == "Yes" and key == "deps" and S.get("Dependabot security updates") == "disabled":
+            extra.append("Dependabot security updates (auto-fix PRs) off")
+        open_ = {"secrets": "open secret scanning alerts", "sast": "open code scanning alerts", "deps": "open Dependabot alerts"}.get(key)
+        if open_ and v in ("Yes", "Partial") and S.get(open_, "0") not in ("0", "") and not S[open_].startswith("n/a"):
+            extra.append(f"open alerts {S[open_]}")
+        out[col] = (v, ", ".join(extra))
+    return out
+
+
+def repo_type(rep):
+    h = rep["has"]
+    return ("Application" if "code" in h else "") + (" + " if "code" in h and "terraform" in h else "") \
+        + ("Infrastructure (Terraform)" if "terraform" in h else "") or "Other"
+
+
+def write_summary_csv(reports, path):
+    cols = ["Repository", "Repo type"] + [c[1] for c in CONTROLS] + ["Notes"]
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        wr = csv.writer(f)
+        wr.writerow(cols)
+        for rep in reports:
+            s = summarize(rep)
+            notes = "; ".join(f"{c}: {n}" for c, (_, n) in s.items() if n)
+            wr.writerow([rep["name"], repo_type(rep)] + [s[c[1]][0] for c in CONTROLS] + [notes])
+    return len(reports)
+
+
+def write_glossary_csv(path):
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        wr = csv.writer(f)
+        wr.writerow(["Column", "Full name", "What it checks", "Expected for", "Typical tools"])
+        wr.writerows(c[1:] for c in CONTROLS)
+        wr.writerow([])
+        wr.writerow(["Value", "Meaning"])
+        wr.writerows(SUMMARY_VALUES)
+
+
+def write_xlsx_report(reports, path, meta):
+    """One workbook: Summary (colour-coded), Details, GitHub settings, Glossary."""
+    from _xlsx import Sheet, write_xlsx
+    vstyle = {"Yes": "yes", "Partial": "partial", "No": "no", "Not verified": "unknown", "N/A": "na"}
+    H = lambda cols: [(c, "header") for c in cols]  # noqa: E731
+
+    gen = f"Generated {dt.datetime.now().strftime('%Y-%m-%d %H:%M')} by repo-checks · {meta}"
+    head = ["Repository", "Repo type"] + [c[1] for c in CONTROLS] + ["Notes"]
+    rows = [[("Security and quality checks per repository", "title")], [gen], [], H(head)]
+    for rep in reports:
+        s = summarize(rep)
+        notes = "\n".join(f"{c}: {n}" for c, (_, n) in s.items() if n)
+        rows.append([(rep["name"], "bold"), (repo_type(rep), "wrap")]
+                    + [(s[c[1]][0], vstyle[s[c[1]][0]]) for c in CONTROLS] + [(notes, "wrap")])
+    rows += [[], [("Status values", "bold")]] + [[(v, vstyle[v]), m] for v, m in SUMMARY_VALUES]
+    summary = Sheet("Summary", rows, widths=[38, 16] + [14] * len(CONTROLS) + [70], freeze=(4, 1), autofilter=True, header_row=4)
+
+    def dstyle(st):
+        return "yes" if st.startswith("Covered") else "no" if st.startswith("GAP:") else "unknown" if st.startswith("GAP?") \
+            else "na" if st == STATUS["-"] else "partial"
+    drows = [H(CSV_COLS)]
+    for rep in reports:
+        for r in report_rows(rep):
+            drows.append([(r[c], dstyle(r[c]) if c == "Status" else "wrap") for c in CSV_COLS])
+    details = Sheet("Details", drows, widths=[30, 22, 30, 24, 40, 14, 20, 30, 14, 22, 60], freeze=(1, 1), autofilter=True)
+
+    srows = [H(["Repository", "Setting", "Value"])]
+    for rep in reports:
+        srows += [[rep["name"], k, (v, "wrap")] for k, v in rep["settings"].items()]
+        srows += [[rep["name"], "observation", (o, "wrap")] for o in rep["observations"]]
+    settings = Sheet("GitHub settings", srows, widths=[30, 30, 100], freeze=(1, 1), autofilter=True)
+
+    grows = [H(["Column", "Full name", "What it checks", "Expected for", "Typical tools"])]
+    grows += [[(c[1], "bold")] + [(x, "wrap") for x in c[2:]] for c in CONTROLS]
+    grows += [[], H(["Value", "Meaning"])] + [[(v, vstyle[v]), (m, "wrap")] for v, m in SUMMARY_VALUES]
+    grows += [[], H(["Details sheet column", "Meaning"])] + [[(k, "bold"), (v, "wrap")] for k, v in DETAIL_COL_HELP.items()]
+    glossary = Sheet("Glossary", grows, widths=[22, 36, 60, 28, 45])
+    write_xlsx(path, [summary, details, settings, glossary])
+
+
+DETAIL_COL_HELP = {
+    "Area": "The control (see the columns above), in plain words",
+    "Tool": "The tool or GitHub feature found; (none) = nothing found",
+    "Tool type": "Open source, GitHub native, commercial, or company-provided",
+    "Status": "Covered / Covered (org level) / Covered (seen on GitHub) / GAP / Not applicable / Manual only",
+    "Runs when": "What starts it: pull request, push, schedule, manual, or a GitHub setting",
+    "Fails the build?": "Yes = a finding blocks the run or merge; No (advisory) = it runs but never fails",
+    "Configured in": "Repo workflow, repo config file, org level, or seen on GitHub",
+    "Details": "Where exactly: workflow file and chain, setting, ruleset, or recent results",
+}
+
+
 def md(x):
     return str(x).replace("|", "\\|").replace("\n", " ")
 
@@ -886,24 +1089,36 @@ def md(x):
 def write_md(reports, path, meta):
     L = ["# Security and quality checks per repository", "",
          f"*Generated {dt.datetime.now().strftime('%Y-%m-%d %H:%M')} by `repo-checks` · {meta}*", "",
-         "**Legend:** ✅ covered in the repo or seen running on GitHub · 🏢 covered at org level "
-         "(org security configuration, org ruleset, org-required workflow) · ❌ gap: needed, nothing found · "
-         "❓ nothing in the repo's workflows and the GitHub side was not checked · ➖ not applicable", "",
+         "**Legend:** " + " · ".join(f"{SUMMARY_ICON[v]} {v}" for v, _ in SUMMARY_VALUES)
+         + " (meanings under *Status values*)", "",
          "## Summary", "",
-         "| Repository | " + " | ".join(AREA[c][0] for c in CATS) + " |",
-         "|---|" + "---|" * len(CATS)]
+         "| Repository | Type | " + " | ".join(c[1] for c in CONTROLS) + " |",
+         "|---|---|" + "---|" * len(CONTROLS)]
+    notes = []
+    for rep in reports:
+        s = summarize(rep)
+        L.append(f"| {md(rep['name'])} | {md(repo_type(rep))} | " + " | ".join(SUMMARY_ICON[s[c[1]][0]] for c in CONTROLS) + " |")
+        notes += [f"- **{md(rep['name'])}**, {c}: {md(n)}" for c, (_, n) in s.items() if n]
+    if notes:
+        L += ["", "### Notes", ""] + notes
+    L += ["", "## Tools per repository", "",
+          "| Repository | " + " | ".join(c[1] for c in CONTROLS if c[0] != "branch") + " |",
+          "|---|" + "---|" * (len(CONTROLS) - 1)]
     for rep in reports:
         cells = []
-        for c in CATS:
-            st = rep["status"][c]
-            tools = sorted({it["check"] for it in rep["items"] if it["cat"] == c})
-            label = ", ".join(tools[:3]) + (" …" if len(tools) > 3 else "")
-            cells.append(f"{ICON[st]} {md(label)}" if tools else f"{ICON[st]}" + (" gap" if st.startswith("GAP") else ""))
+        for key, *_ in CONTROLS:
+            if key == "branch":
+                continue
+            tools = sorted({it["check"] for it in rep["items"] if it["cat"] == key})
+            cells.append(md(", ".join(tools)) if tools else "-")
         L.append(f"| {md(rep['name'])} | " + " | ".join(cells) + " |")
-    L += ["", "## What each area means", "", "| Area | Why it matters |", "|---|---|"]
-    L += [f"| {a} | {w} |" for c, (a, w) in AREA.items() if c != "review"]
+    L += ["", "## What the columns mean", "", "| Column | Full name | What it checks | Expected for | Typical tools |",
+          "|---|---|---|---|---|"] + [f"| **{c[1]}** | {c[2]} | {c[3]} | {c[4]} | {c[5]} |" for c in CONTROLS]
+    L += ["", "## Status values", "", "| Value | Meaning |", "|---|---|"] \
+        + [f"| {SUMMARY_ICON[v]} {v} | {m} |" for v, m in SUMMARY_VALUES]
+    L += ["", "## Details per repository"]
     for rep in reports:
-        L += ["", f"## {md(rep['name'])}", "",
+        L += ["", f"### {md(rep['name'])}", "",
               f"`{rep['repo']}` · branch read: `{rep['branch']}` · contains: {rep['has']}", "",
               "| Area | Tool | What the tool does | Tool type | Runs when | Fails the build? | Configured in | Details |",
               "|---|---|---|---|---|---|---|---|"]
@@ -993,17 +1208,49 @@ def targets(a, gh):
 CI_TRIGS = ("PR", "push", "merge-queue", "schedule", "GitHub schedule", "bot schedule")
 
 
+REPORT_FORMATS = ("xlsx", "md", "csv")
+
+
+def report_settings(a):
+    """(folder, formats) to write the report files to: --out, else REPORT_DIR from the config when no other
+    output option is given. Formats: --formats, else REPORT_FORMATS, else all."""
+    def parse(v, where):
+        f = {x.lower() for x in re.split(r"[\s,]+", v or "") if x}
+        bad = f - set(REPORT_FORMATS)
+        if bad:
+            print(f"{where}: unknown format(s) {', '.join(sorted(bad))} (use {', '.join(REPORT_FORMATS)})", file=sys.stderr)
+            sys.exit(2)
+        return f
+    fmts = parse(a.formats, "--formats") if a.formats else None
+    if a.out:
+        return os.path.expanduser(a.out), fmts or set(REPORT_FORMATS)
+    if a.no_report or a.csv or a.md or a.xlsx:
+        return None, set()
+    path = os.environ.get("WORKBENCH_CONFIG") or os.path.expanduser("~/.config/workbench/config.env")
+    if not os.path.isfile(path):
+        return None, set()
+    from _cfg import cfg
+    if not cfg.raw.get("REPORT_DIR"):
+        return None, set()
+    return cfg.get("REPORT_DIR"), fmts or parse(cfg.raw.get("REPORT_FORMATS"), "REPORT_FORMATS") or set(REPORT_FORMATS)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("repos", nargs="*", help="owner/repo or a clone folder (default: GITHUB_ORG/REPO_GLOB on GitHub)")
     ap.add_argument("--ref", help="branch to read (default: the repo's default branch)")
     ap.add_argument("--local", action="store_true", help="without repo arguments: local clones in REPOS_DIR, not GitHub")
     ap.add_argument("--csv", metavar="FILE", help="write the report as CSV: one row per repo x area x tool (gaps included)")
+    ap.add_argument("--out", metavar="DIR", help="write the report files into DIR (default: REPORT_DIR in the config)")
+    ap.add_argument("--formats", metavar="LIST", help="for --out / REPORT_DIR: xlsx,md,csv (default: REPORT_FORMATS, else all)")
+    ap.add_argument("--xlsx", metavar="FILE", help="write the report as an Excel workbook: Summary, Details, GitHub settings, Glossary")
+    ap.add_argument("--no-report", action="store_true", help="print only; ignore REPORT_DIR in the config")
     ap.add_argument("--md", metavar="FILE", help="write the report as Markdown tables (summary matrix + one table per repo)")
     ap.add_argument("--no-fetch", action="store_true", help="local clones: use what is already fetched")
     ap.add_argument("--no-github", action="store_true", help="skip the GitHub-side part (settings, results, apps)")
     ap.add_argument("--depth", type=int, default=4, help="how deep to follow reusable workflows / actions (4)")
     a = ap.parse_args()
+    out_dir, formats = report_settings(a)
 
     gh, gh_note = _gh.client("repo-checks")
     tlist, rdir, sel_note = targets(a, gh)
@@ -1027,6 +1274,9 @@ def main():
             if not a.no_fetch:
                 r = git(path, "fetch", "--quiet", "--prune", "origin")
                 fetched = "" if r.returncode == 0 else f"  {C['warn']}(fetch failed, using what is local){C['0']}"
+                if r.returncode == 0:
+                    # origin/HEAD is cached at clone time; refresh it so a changed default branch is picked up
+                    git(path, "remote", "set-head", "origin", "--auto")
             ref = f"origin/{a.ref}" if a.ref else _gh.default_branch(path)
             if not ref or git(path, "rev-parse", "--verify", "--quiet", ref).returncode != 0:
                 print(f"\n{C['bad']}{name}: ref {ref or '(default branch)'} not found{C['0']}")
@@ -1152,6 +1402,9 @@ def main():
         if ev and ev["apps"]:
             obs.append("Other apps / statuses reporting checks: " + ", ".join(sorted(ev["apps"])))
         obs.extend(sc.notes)
+        if ev and ev["settings"].get("CodeQL languages not scanned"):
+            obs.append("CodeQL default setup does not scan " + ev["settings"]["CodeQL languages not scanned"]
+                       + ": add the language in Settings > Code security > CodeQL (Edit), or use an advanced setup")
         if sc.other_actions:
             print(f"    actions not followed (check what they do): {', '.join(sorted(sc.other_actions))}")
         if sc.plain_pr_workflows:
@@ -1164,7 +1417,8 @@ def main():
             print(f"  {C['b']}GitHub side{C['0']} {C['dim']}(repo, org and enterprise settings; {src.branch}){C['0']}")
             for k, v in ev["settings"].items():
                 good = v.startswith(("enabled", "configured", "yes", "required")) or k == "security configuration" and not v.startswith(("none", "unknown"))
-                bad = v.startswith(("disabled", "not-configured", "none", "no", "not required")) or v == "0" and k == "required approvals"
+                bad = v.startswith(("disabled", "not-configured", "none", "no", "not required")) or v == "0" and k == "required approvals" \
+                    or k == "CodeQL languages not scanned" or k.endswith("results stopped")
                 print(f"    {k:<28} {C['ok'] if good else C['warn'] if bad else ''}{v}{C['0']}")
             if ev["apps"]:
                 print(f"    other apps / statuses reporting checks: {', '.join(sorted(ev['apps']))}")
@@ -1189,11 +1443,29 @@ def main():
         why = "--no-github" if a.no_github else (gh_note or "no token")
         print(f"\n{C['warn']}GitHub side not checked ({why}): org-level CodeQL, secret scanning, Dependabot alerts, org rulesets "
               f"and org-installed apps are invisible, so GAP? may be covered there.{C['0']}")
+    meta = (f"GitHub side {'checked' if checked_gh else 'NOT checked (' + ('--no-github' if a.no_github else 'no token') + '): ❓ cells may be covered at org level'}"
+            f" · {len(reports)} repo(s)")
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        made = []
+        if "xlsx" in formats:
+            write_xlsx_report(reports, os.path.join(out_dir, "report.xlsx"), meta)
+            made.append("report.xlsx")
+        if "csv" in formats:
+            write_summary_csv(reports, os.path.join(out_dir, "summary.csv"))
+            n = write_csv(reports, os.path.join(out_dir, "details.csv"))
+            write_glossary_csv(os.path.join(out_dir, "glossary.csv"))
+            made += ["summary.csv", f"details.csv ({n} rows)", "glossary.csv"]
+        if "md" in formats:
+            write_md(reports, os.path.join(out_dir, "report.md"), meta)
+            made.append("report.md")
+        print(f"Report: {out_dir}/  " + " · ".join(made))
+    if a.xlsx:
+        write_xlsx_report(reports, a.xlsx, meta)
+        print(f"Excel: {a.xlsx}")
     if a.csv:
         print(f"CSV: {a.csv} ({write_csv(reports, a.csv)} rows)")
     if a.md:
-        meta = (f"GitHub side {'checked' if checked_gh else 'NOT checked (' + ('--no-github' if a.no_github else 'no token') + '): ❓ cells may be covered at org level'}"
-                f" · {len(reports)} repo(s)")
         write_md(reports, a.md, meta)
         print(f"Markdown: {a.md}")
     print(f"{C['dim']}{gh.calls} GitHub API call(s){C['0']}")
