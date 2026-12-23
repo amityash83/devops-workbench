@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bolt ECS cluster EC2 hosts as a ServiceNow CMDB upload CSV (one row per host).
+# ECS cluster EC2 hosts as a ServiceNow CMDB upload CSV (one row per host).
 #
 #   tools/inventory/cmdb_ecs_servers.sh                         dev, staging, preprod, prod
 #   tools/inventory/cmdb_ecs_servers.sh -e staging,prod > cmdb.csv
@@ -9,36 +9,38 @@
 #   -e env[,env...]   environments (default: ENVS in ~/.config/workbench/config.env)
 #   -s state,...      instance states (default: running)
 #   -o file           write to this file instead of stdout
-#   -d dir            one file per environment: <dir>/bolt-ecs-cmdb-<env>.csv
+#   -d dir            one file per environment: <dir>/ecs-cmdb-<env>.csv
 #   -h                help
 #
-# Hosts come from the Bolt ECS cluster of each environment (ECS_CLUSTER_PATTERN, e.g.
-# glidehealth-dev-bolt): the container instances registered with it, plus any instance in
+# Hosts come from the app's ECS cluster of each environment (ECS_CLUSTER_PATTERN, e.g.
+# example-dev-app): the container instances registered with it, plus any instance in
 # its Auto Scaling group (ECS_ASG_PATTERN) that is not registered (yet).
 # Server Name = EC2 Name tag (falls back to the hostname when untagged). The Name tag is the same
 # on every ASG host of an environment, so "Host Name" (EC2 private hostname) tells them apart.
 # Operating System comes from the AMI name (e.g. "Amazon Linux 2023").
-# Fixed CMDB values (owners, BA/LeanIX/AS numbers, ...) are set at the top of the script.
+# Fixed CMDB values (owners, BA/LeanIX/AS numbers, ...) come from the CMDB_* keys in the config.
 # Read-only (sts, ecs list/describe, ec2 describe-instances/describe-images).
 set -uo pipefail
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/../bin/_cfg.sh"
-cfg_need AWS_PROFILE_PATTERN ECS_CLUSTER_PATTERN ECS_ASG_PATTERN
+cfg_need AWS_PROFILE_PATTERN ECS_CLUSTER_PATTERN ECS_ASG_PATTERN \
+  CMDB_DOMAIN CMDB_BUSINESS_OWNER CMDB_SERVICE_OWNER CMDB_BUSINESS_UNIT CMDB_COMPANY CMDB_SUPPORT_GROUP \
+  CMDB_BA_NUMBER CMDB_LEANIX_ID
 
-# ---- fixed CMDB values ------------------------------------------------------------------
-SERVER_PLATFORM="AWS EC2"
-DOMAIN="NAMCK"
-DOMAIN_OTHER="NA"
-BUSINESS_OWNER="Rakesh Wagh"
-SERVICE_OWNER="Sravani Muppalla"
-APP_HOSTED="None"
-BUSINESS_UNIT="McKesson Provider Solutions"
-COMPANY="Oncology and Multispecialty (O&M)"
-SUPPORT_GROUP="Glide Support"
-SERVER_FUNCTION="Tool"
-BA_NUMBER="BA32274"
-LEANIX_ID="100013305"
-declare -A AS_NUMBER=([dev]=AS41799 [staging]=AS41206 [preprod]=AS42662 [prod]=AS41199)
+# ---- fixed CMDB values (config: CMDB_*; CMDB_AS_NUMBER_<env> per environment) ----------
+SERVER_PLATFORM=${CMDB_SERVER_PLATFORM:-AWS EC2}
+DOMAIN=$CMDB_DOMAIN
+DOMAIN_OTHER=${CMDB_DOMAIN_OTHER:-NA}
+BUSINESS_OWNER=$CMDB_BUSINESS_OWNER
+SERVICE_OWNER=$CMDB_SERVICE_OWNER
+APP_HOSTED=${CMDB_APP_HOSTED:-None}
+BUSINESS_UNIT=$CMDB_BUSINESS_UNIT
+COMPANY=$CMDB_COMPANY
+SUPPORT_GROUP=$CMDB_SUPPORT_GROUP
+SERVER_FUNCTION=${CMDB_SERVER_FUNCTION:-Tool}
+BA_NUMBER=$CMDB_BA_NUMBER
+LEANIX_ID=$CMDB_LEANIX_ID
+as_number() { local k="CMDB_AS_NUMBER_$1"; echo "${!k:-}"; }
 declare -A ENV_LABEL=([dev]=Dev [staging]=Staging [preprod]=Preprod [prod]=Prod)
 # -----------------------------------------------------------------------------------------
 
@@ -145,7 +147,7 @@ run() {
       printf '%s\t' "${name:-${host:-$iid}}" "${host:-$iid}" "$iid" "$ip" "$state" \
         "$SERVER_PLATFORM" "$DOMAIN" "$DOMAIN_OTHER" "${os[$ami]:-$(os_of "" "" "$platform")}" "${ENV_LABEL[$env]:-$env}" \
         "$BUSINESS_OWNER" "$SERVICE_OWNER" "$APP_HOSTED" "$BUSINESS_UNIT" "$COMPANY" \
-        "$SUPPORT_GROUP" "$SERVER_FUNCTION" "$LOCATION" "$BA_NUMBER" "$LEANIX_ID" "${AS_NUMBER[$env]:-}" \
+        "$SUPPORT_GROUP" "$SERVER_FUNCTION" "$LOCATION" "$BA_NUMBER" "$LEANIX_ID" "$(as_number "$env")" \
         "$acct" "$cluster"
       printf '\n'
     done < <(sort -t$'\t' -k4,4V <<< "$ec2")
@@ -157,7 +159,7 @@ run() {
 if [ -n "$DIR" ]; then
   mkdir -p "$DIR" || exit 2
   for e in $ENV_LIST; do
-    f="$DIR/bolt-ecs-cmdb-$e.csv"
+    f="$DIR/ecs-cmdb-$e.csv"
     ENV_LIST=$e run | sed 's/\t$//' | csv > "$f"
     n=$(($(wc -l < "$f") - 1))
     if [ "$n" -gt 0 ]; then echo "wrote $f ($n rows)" >&2; else rm -f "$f"; echo "WARN: $e: no rows, no file written" >&2; fi

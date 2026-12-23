@@ -10,7 +10,7 @@ default account list is read from the infra repo's
 |---|---|---|
 | `vpc_inventory.sh` | Each VPC: name, ID, CIDR, default VPC or not | Which networks exist in which account |
 | `ecs_instance_inventory.sh` | EC2 instances registered to an ECS cluster: cluster, name, private IP, VPC, agent connected, running tasks | ECS capacity per cluster |
-| `cmdb_ecs_servers.sh` | Bolt ECS cluster hosts in the ServiceNow CMDB upload format (fixed values at the top of the script) | CMDB server records |
+| `cmdb_ecs_servers.sh` | ECS cluster hosts in the ServiceNow CMDB upload format (fixed CMDB values from the `CMDB_*` config keys) | CMDB server records |
 | `ec2_inventory.sh` | **Every** EC2 instance, any state, with what it is used for (ECS, EKS, ASG or Standalone), its IaC tags, and for ECS instances the cluster, agent status and running tasks | The full picture, including instances made by hand or by other repos. **Includes everything `ecs_instance_inventory.sh` shows** |
 
 For a regular inventory, `vpc_inventory.sh` + `ec2_inventory.sh` are enough; `ecs_instance_inventory.sh` is a shorter view of only the ECS instances (filter `ec2_inventory.sh` on `UsedBy = ECS` for the same rows).

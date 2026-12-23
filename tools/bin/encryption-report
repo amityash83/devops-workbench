@@ -1,9 +1,9 @@
 #!/usr/bin/python3 -I
 """encryption-report: which resources are encrypted at rest, with which kind of key, and how a switch to a CMK works.
 
-  encryption-report dev                      # Bolt resources (name/ARN contains NAME_FILTER) in dev
+  encryption-report dev                      # our resources (name/ARN contains NAME_FILTER) in dev
   encryption-report dev staging preprod prod
-  encryption-report prod --all               # every resource in the account, not only Bolt (listing only)
+  encryption-report prod --all               # every resource in the account, not only ours (listing only)
   encryption-report dev --csv enc-dev.csv    # also write a CSV (one row per resource)
   encryption-report dev --only rds,s3        # some services only
 
@@ -101,7 +101,7 @@ class Kms:
 
 
 def collect(env, sess, only, all_res):
-    name_f = cfg.get("NAME_FILTER", "bolt").lower()
+    name_f = cfg.get("NAME_FILTER").lower()
     kms = Kms(sess)
     rows, errors = [], []
 
