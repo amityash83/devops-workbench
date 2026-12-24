@@ -59,20 +59,28 @@ def _config_token_file():
 
 
 def token():
-    """(token, problem). Both None = no token configured."""
+    """(token, problem): GH_TOKEN / GITHUB_TOKEN, then GITHUB_TOKEN_FILE, then the GitHub CLI login
+    (`gh auth token`). Both None = no token anywhere."""
     t = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if t:
         return t.strip(), None
+    problem = None
     f = os.path.expanduser(_config_token_file())
-    if not os.path.isfile(f):
-        return None, None
-    if os.stat(f).st_mode & 0o077:
-        return None, f"{f} is readable by others: chmod 600 {f}"
-    t = open(f).read().strip()
-    if not t:
-        return None, f"{f} is empty: paste the token into it (one line)"
-    return t, None
-
+    if os.path.isfile(f):
+        if os.stat(f).st_mode & 0o077:
+            problem = f"{f} is readable by others: chmod 600 {f}"
+        else:
+            t = open(f).read().strip()
+            if t:
+                return t, None
+            problem = f"{f} is empty: paste the token into it (one line), or log in with 'gh auth login'"
+    try:
+        r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=15)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip(), None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None, problem
 
 class GitHub:
     """Tiny GitHub REST client. get() returns (data, http_status) and never raises; on an error data is
@@ -138,7 +146,7 @@ def q(name):
 def client(agent):
     """(GitHub client, note). Unauthenticated client when there is no token (public repos only)."""
     tok, problem = token()
-    note = problem or (None if tok else "no GitHub token (GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE): "
+    note = problem or (None if tok else "no GitHub token (GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE / gh auth login): "
                        "public repos only, 60 calls/hour, no private repos, alerts or settings")
     return GitHub(tok, agent), note
 

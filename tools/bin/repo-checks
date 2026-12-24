@@ -33,7 +33,7 @@ org (org config / ruleset / required workflow), github (seen on GitHub), GAP (ne
 or Dockerfile - and nothing found), GAP? (nothing in workflows and the GitHub side was not checked).
 Not visible to it: scanners that never report back to GitHub (an external tool scanning on its own).
 
-Token (GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE), read-only: contents, metadata, pull requests,
+Token (GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE, else the gh CLI login), read-only: contents, metadata, pull requests,
 checks, commit statuses, code scanning alerts, secret scanning alerts, Dependabot alerts, and
 administration (branch protection, security configuration). Missing permissions show as "unknown".
 Classic token: repo + security_events (authorised for SSO if the org uses it).
@@ -41,7 +41,7 @@ Classic token: repo + security_events (authorised for SSO if the org uses it).
 Which repos, without repo arguments: REPOS (space-separated owner/repo or folders) and/or REPOS_FILE
 (one per line, # comments) in the config; if neither is set, GITHUB_ORG repos matching REPO_GLOB (+ IAC_REPO).
 With --local or no token, owner/repo entries are read from their clone in REPOS_DIR.
-Token: GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE; with the GitHub CLI: GH_TOKEN=$(gh auth token) repo-checks ...
+Token: GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE, else the GitHub CLI login (gh auth token) is used.
 Exit: 0 no gaps, 1 at least one GAP or GAP?, 2 usage / config error or a repo could not be read.
 """
 import argparse

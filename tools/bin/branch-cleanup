@@ -22,7 +22,7 @@ Verdict per branch:
 Long-lived (never deleted; the merge targets checked): the repo's default branch and main, master,
 dev, develop, staging, stage, preprod, prod, production, demo, qa, uat, plus --protect REGEX.
 
-Token: GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE. Report: read access to contents, metadata and pull
+Token: GH_TOKEN / GITHUB_TOKEN / GITHUB_TOKEN_FILE, else the gh CLI login. Report: read access to contents, metadata and pull
 requests. --delete: contents write. Without a token only public repos work (60 calls/hour).
 About 1-4 API calls per branch.
 
