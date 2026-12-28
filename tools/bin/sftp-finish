@@ -1,0 +1,241 @@
+# sftp-finish
+
+#!/usr/bin/python3 -I
+"""sftp-finish: what is still left to do on an AWS Transfer Family SFTP server after its Terraform apply. Read-only.
+
+  sftp-finish <env>                 # every SFTP server of ours in that environment
+  sftp-finish <env> --server <id>   # one server
+  sftp-finish <env> --no-probe      # skip the network checks (DNS, ssh-keyscan)
+  sftp-finish <env> --json
+
+Checks per server, each marked done / to do / unknown:
+  1. Host key  AWS generates a host key when the server is created, and the server presents the OLDEST key of each
+               type. Until the generated key is deleted, clients see that key and not the managed one (the key whose
+               description contains SFTP_MANAGED_KEY_MATCH, default "Terraform").
+  2. DNS       the hostname in the server's transfer:customHostname tag resolves to the endpoint's IP addresses.
+  3. Presented key  ssh-keyscan of the hostname (or the endpoint) returns the managed key's fingerprint. Needs network
+               access to the endpoint (a private VPC endpoint is reachable only from inside the network).
+  4. Users     every user has at least one SSH public key and a home directory or mappings.
+
+Config (optional): SFTP_MANAGED_KEY_MATCH (default "Terraform"), SFTP_TEST_USER (default "devtest", used in the
+login test line). A hostname in an internal-only zone doesn't resolve from outside the network, so DNS shows "?"
+there; run it from a machine inside the network for a real answer.
+
+Prints the commands for the steps that are left (it never runs them; deleting a host key is up to you).
+Exit: 0 everything done, 1 steps left or unknown, 2 error.
+"""
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+MARK = {"done": f"{C['ok']}done {C['0']}", "todo": f"{C['bad']}to do{C['0']}", "unknown": f"{C['warn']}?    {C['0']}"}
+MANAGED = cfg.get("SFTP_MANAGED_KEY_MATCH", "Terraform")
+TEST_USER = cfg.get("SFTP_TEST_USER", "devtest")
+
+
+def tag(tags, key):
+    return next((t["Value"] for t in tags or [] if t["Key"] == key), None)
+
+
+def host_keys(transfer, sid):
+    keys = []
+    for k in transfer.list_host_keys(ServerId=sid)["HostKeys"]:
+        d = transfer.describe_host_key(ServerId=sid, HostKeyId=k["HostKeyId"])["HostKey"]
+        keys.append({"id": d["HostKeyId"], "type": d["Type"], "fingerprint": d["HostKeyFingerprint"],
+                     "imported": d["DateImported"], "description": d.get("Description") or "",
+                     "managed": MANAGED.lower() in (d.get("Description") or "").lower()})
+    return sorted(keys, key=lambda k: k["imported"])
+
+
+def endpoint_info(ec2, server):
+    det = server.get("EndpointDetails") or {}
+    vpce = det.get("VpcEndpointId")
+    if server.get("EndpointType") != "VPC" or not vpce:
+        return {"vpce": None, "dns": server.get("ServerId") + f".server.transfer.{cfg.region}.amazonaws.com", "ips": []}
+    e = ec2.describe_vpc_endpoints(VpcEndpointIds=[vpce])["VpcEndpoints"][0]
+    ips = []
+    if e.get("NetworkInterfaceIds"):
+        for n in ec2.describe_network_interfaces(NetworkInterfaceIds=e["NetworkInterfaceIds"])["NetworkInterfaces"]:
+            ips.append(n["PrivateIpAddress"])
+            ips += [a["PublicIp"] for a in [n.get("Association") or {}] if a.get("PublicIp")]
+    return {"vpce": vpce, "dns": (e.get("DnsEntries") or [{}])[0].get("DnsName"), "ips": sorted(ips)}
+
+
+def resolve(name):
+    try:
+        return sorted({a[4][0] for a in socket.getaddrinfo(name, 22, proto=socket.IPPROTO_TCP)})
+    except OSError:
+        return None
+
+
+def keyscan(host):
+    """Fingerprints (SHA256:...) the server presents, or None if it can't be reached."""
+    if not (shutil.which("ssh-keyscan") and shutil.which("ssh-keygen")):
+        return None
+    try:
+        out = subprocess.run(["ssh-keyscan", "-T", "5", "-t", "rsa,ecdsa,ed25519", host],
+                             capture_output=True, text=True, timeout=30).stdout
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if not out.strip():
+        return None
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".pub") as f:
+        f.write(out)
+    try:
+        fp = subprocess.run(["ssh-keygen", "-l", "-E", "sha256", "-f", f.name], capture_output=True, text=True).stdout
+    finally:
+        os.unlink(f.name)
+    return sorted({line.split()[1] for line in fp.splitlines() if len(line.split()) > 1})
+
+
+def users(transfer, sid):
+    out = []
+    for p in transfer.get_paginator("list_users").paginate(ServerId=sid):
+        for u in p["Users"]:
+            d = transfer.describe_user(ServerId=sid, UserName=u["UserName"])["User"]
+            out.append({"name": d["UserName"], "keys": len(d.get("SshPublicKeys") or []),
+                        "home": bool(d.get("HomeDirectory") or d.get("HomeDirectoryMappings"))})
+    return out
+
+
+def check(env, server, transfer, ec2, probe):
+    sid = server["ServerId"]
+    name = tag(server.get("Tags"), "Name") or sid
+    host = tag(server.get("Tags"), "transfer:customHostname")
+    keys = host_keys(transfer, sid)
+    ep = endpoint_info(ec2, server)
+    us = users(transfer, sid)
+    prof = cfg.profile(env)
+    steps, nxt = [], []
+
+    managed = [k for k in keys if k["managed"]]
+    presented = {}
+    for k in keys:  # oldest key of each type is the one presented
+        presented.setdefault(k["type"], k)
+    wrong = [k for k in presented.values() if not k["managed"]]
+    if not managed:
+        steps.append(("Host key", "todo", f"no key whose description contains '{MANAGED}'"))
+    elif wrong:
+        steps.append(("Host key", "todo", "server presents " + ", ".join(
+            f"{k['id']} ({k['type']}, {k['description'] or 'AWS generated'})" for k in wrong)))
+        for k in wrong:
+            nxt.append(f"aws transfer delete-host-key --profile {prof} --region {cfg.region} "
+                       f"--server-id {sid} --host-key-id {k['id']}")
+    else:
+        steps.append(("Host key", "done", ", ".join(f"{k['id']} {k['fingerprint']}" for k in managed)))
+    want = {k["fingerprint"] for k in managed}
+
+    if not host:
+        steps.append(("DNS", "unknown", "no transfer:customHostname tag on the server"))
+    elif not probe:
+        steps.append(("DNS", "unknown", f"{host}: not checked (--no-probe)"))
+    else:
+        got = resolve(host)
+        if got is None:
+            # an internal (split-horizon) zone looks the same as a missing record from outside the network
+            steps.append(("DNS", "unknown", f"{host} does not resolve here: no record yet, or this machine can't "
+                                            f"see that zone (check from inside the network)"))
+            nxt.append(f"DNS (if missing): CNAME {host} -> {ep['dns']}")
+        elif ep["ips"] and set(got) & set(ep["ips"]):
+            steps.append(("DNS", "done", f"{host} -> {', '.join(got)}"))
+        else:
+            steps.append(("DNS", "todo", f"{host} -> {', '.join(got)}, but the endpoint is {', '.join(ep['ips'])}"))
+            nxt.append(f"DNS: point {host} at {ep['dns']}")
+
+    if not probe:
+        steps.append(("Presented key", "unknown", "not checked (--no-probe)"))
+    else:
+        target = host if host and resolve(host) else ep["dns"]
+        fps = keyscan(target) if target else None
+        if fps is None:
+            steps.append(("Presented key", "unknown", f"{target}: not reachable from here (run it from inside the "
+                                                      f"network), or ssh-keyscan missing"))
+        elif want and set(fps) <= want:
+            steps.append(("Presented key", "done", f"{target}: {', '.join(fps)}"))
+        else:
+            steps.append(("Presented key", "todo", f"{target}: {', '.join(fps)} (managed: {', '.join(want) or '-'})"))
+
+    bad = [u for u in us if not u["keys"] or not u["home"]]
+    if not us:
+        steps.append(("Users", "todo", "no users"))
+    elif bad:
+        steps.append(("Users", "todo", ", ".join(
+            f"{u['name']} ({'no SSH key' if not u['keys'] else 'no home'})" for u in bad)))
+    else:
+        steps.append(("Users", "done", ", ".join(f"{u['name']} ({u['keys']} key)" for u in us)))
+
+    if nxt and wrong:
+        nxt.insert(0, "Before deleting a host key: make sure no client pins the old fingerprint (known_hosts, "
+                      "a job's host key setting), or update it at the same time.")
+    test_user = next((u["name"] for u in us if u["name"] == TEST_USER), us[0]["name"] if us else None)
+    if host and test_user:
+        nxt.append(f"Login test (from inside the network): sftp -i <private key> {test_user}@{host}  "
+                   f"-> first-connect fingerprint must be {', '.join(want) or '?'}")
+    return {"env": env, "server": sid, "name": name, "state": server["State"], "hostname": host,
+            "endpoint": ep, "keys": [{**k, "imported": k["imported"].isoformat()} for k in keys],
+            "steps": [{"step": s, "status": st, "detail": d} for s, st, d in steps], "next": nxt}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("env")
+    ap.add_argument("--server")
+    ap.add_argument("--no-probe", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    env = cfg.check_env(a.env)
+    try:
+        s = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region)
+        transfer, ec2 = s.client("transfer"), s.client("ec2")
+        found = []
+        for p in transfer.get_paginator("list_servers").paginate():
+            for srv in p["Servers"]:
+                if a.server and srv["ServerId"] != a.server:
+                    continue
+                d = transfer.describe_server(ServerId=srv["ServerId"])["Server"]
+                if not a.server and cfg.name_filter not in (tag(d.get("Tags"), "Name") or "").lower():
+                    continue
+                found.append(d)
+        if not found:
+            print(f"no SFTP server of ours in {env}", file=sys.stderr)
+            return 2
+        res = [check(env, d, transfer, ec2, not a.no_probe) for d in found]
+    except (BotoCoreError, ClientError) as e:
+        print(f"AWS error: {e}", file=sys.stderr)
+        return 2
+
+    if a.json:
+        print(json.dumps(res, indent=2, default=str))
+    else:
+        for r in res:
+            print(f"{C['b']}{r['name']}{C['0']}  {r['server']}  {r['state']}  {r['hostname'] or ''}")
+            print(f"  {C['dim']}endpoint {r['endpoint']['vpce'] or '-'}  {r['endpoint']['dns']}  "
+                  f"{' '.join(r['endpoint']['ips'])}{C['0']}")
+            for st in r["steps"]:
+                print(f"  {MARK[st['status']]}  {st['step']:<14} {st['detail']}")
+            if r["next"]:
+                print("  Next:")
+                for n in r["next"]:
+                    print(f"    {n}")
+            print()
+    return 0 if all(st["status"] == "done" for r in res for st in r["steps"]) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+ 

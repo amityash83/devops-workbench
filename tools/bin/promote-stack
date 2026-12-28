@@ -1,0 +1,378 @@
+# promote-stack
+
+#!/usr/bin/python3 -I
+"""promote-stack: copy Terraform live stacks from one environment to another, replacing the per-environment values.
+
+  promote-stack <stack>... <to-env>              # dry run: what would be copied and changed, and what to review
+  promote-stack <stack>... <to-env> --write      # write the new stacks (refuses if a target exists)
+  promote-stack <stack>... <to-env> --write --overwrite   # also update existing targets (files only there are kept)
+  promote-stack <stack>... <to-env> --check      # after --write: terraform fmt, init -backend=false + validate,
+                                                 # and STACK_CHECK_CMD / STACK_ORDER_CMD from the config
+  promote-stack <stack>... <to-env> --diff       # show every changed line
+
+<stack> is a stack folder in one environment's LIVE_DIR (absolute, or relative to IAC_REPO or the current folder).
+A folder that holds several stacks (e.g. foundation/sftp) means all of them. Only files tracked by git are copied.
+
+Per-environment values replaced (one pass, so a value is never replaced twice):
+  account id (ACCOUNT_<env>), AWS profile (AWS_PROFILE_PATTERN), PUBLIC_HOST_<env>, DNS_LABEL_<env> (".label."
+  inside hostnames; may be empty, e.g. prod hostnames without a label), the ECS host type matching
+  ECS_HOST_ATTRIBUTE_GLOB, the provider tags in PROMOTE_LEARN_TAGS (default "Account AS_Number"; the value most
+  used in each environment's provider.tf files; PROMOTE_VALUE_<tag>_<env> sets it for an environment whose
+  stacks lack the tag), and the environment name as a whole word (lower and Title case).
+
+Flagged for review, never changed: AWS resource ids (vpc-, subnet-, sg-, pcx-, tgw-, vpce-, server and host key
+ids ...), ARNs and account ids of other environments, IP addresses and CIDRs, comments that changed, words of
+the source environment that are left, remote state the target environment doesn't have, module pins with a newer
+release tag, and docs that mention the stack in the source environment but not in the target.
+Exit: 0 nothing to review, 1 items to review, 2 error.
+"""
+import argparse
+import collections
+import difflib
+import os
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+import _tf  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+REPO = os.path.realpath(cfg.repo)
+AWS_ID = re.compile(r"\b(?:vpc|subnet|sg|pcx|tgw|tgw-attach|tgw-rtb|vpce|vpce-svc|igw|nat|rtb|eni|ami|lt|i|"
+                    r"hostkey|s|acl|eipalloc|cert|key|alias|fs|db|cluster)-[0-9a-f]{8,17}\b")
+IP = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\d.])")
+ARN_ACCT = re.compile(r"arn:aws[\w-]*:[\w-]+:[\w-]*:(\d{12}):")
+ACCT = re.compile(r"(?<!\d)\d{12}(?!\d)")
+PIN = re.compile(r"\?ref=([A-Za-z0-9_.-]+?)-v(\d+)\.(\d+)\.(\d+)\b")
+BACKEND_KEY = re.compile(r'^\s*key\s*=\s*"([^"]+)/terraform\.tfstate"', re.M)
+COMMENT = re.compile(r"^\s*(#|//|/\*|\*)|\s#\s|\s//\s")
+SKIP_DIRS = {".terraform", ".git"}
+
+
+def die(msg):
+    print(f"promote-stack: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def git(*args):
+    r = subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True, encoding="utf-8")
+    if r.returncode:
+        die(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def rel_repo(p):
+    return os.path.relpath(p, REPO).replace(os.sep, "/")
+
+
+# ---------- per-environment values ----------------------------------------------------------------------------
+def provider_files(env):
+    for root, dirs, files in os.walk(cfg.live_dir(env)):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        if "provider.tf" in files:
+            yield os.path.join(root, "provider.tf")
+
+
+def learn(env):
+    """{tag: most used value} from the env's provider.tf files, and the ECS host type used most in its stacks."""
+    tags = cfg.get("PROMOTE_LEARN_TAGS", "Account AS_Number").split()
+    counts = {t: collections.Counter() for t in tags}
+    for f in provider_files(env):
+        s = open(f, encoding="utf-8", errors="replace").read()
+        for t in tags:
+            for m in re.finditer(rf'^\s*{re.escape(t)}\s*=\s*"([^"]+)"', s, re.M):
+                counts[t][m[1]] += 1
+    out = {t: c.most_common(1)[0][0] for t, c in counts.items() if c}
+    for t in tags:  # PROMOTE_VALUE_<tag>_<env> wins (for an env whose stacks don't carry the tag yet)
+        v = cfg.raw.get(f"PROMOTE_VALUE_{t}_{env}")
+        if v:
+            out[t] = v
+    glob = cfg.get("ECS_HOST_ATTRIBUTE_GLOB", "")
+    if glob:
+        rx = re.compile(re.escape(glob).replace(r"\*", r"[A-Za-z0-9_]+"))
+        hc = collections.Counter()
+        for root, dirs, files in os.walk(cfg.live_dir(env)):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            for fn in files:
+                if fn.endswith((".tf", ".tfvars")):
+                    hc.update(rx.findall(open(os.path.join(root, fn), encoding="utf-8", errors="replace").read()))
+        if hc:
+            out["ECS host type"] = hc.most_common(1)[0][0]
+    return out
+
+
+def word(v):
+    return rf"(?<![A-Za-z0-9]){re.escape(v)}(?![A-Za-z0-9])"
+
+
+def build_map(src, dst):
+    """[(label, regex, from, to)] longest first."""
+    pairs = []
+
+    def add(label, a, b, rx=None):
+        if a is None or b is None or a == b:
+            return
+        pairs.append((label, rx or word(a), a, b))
+
+    add("account id", cfg.account(src), cfg.account(dst))
+    add("AWS profile", cfg.profile(src), cfg.profile(dst))
+    hs, hd = cfg.per_env("PUBLIC_HOST", src, ""), cfg.per_env("PUBLIC_HOST", dst, "")
+    if hs and hd:
+        add("public host", hs, hd)
+    ls, ld = cfg.raw.get(f"DNS_LABEL_{src}"), cfg.raw.get(f"DNS_LABEL_{dst}")
+    if ls is not None or ld is not None:
+        ls, ld = src if ls is None else ls, dst if ld is None else ld
+        if ls and ls != ld:  # "x.stage.example.com" / "stage.example.com" -> preprod (or no label: "x.example.com")
+            pairs.append(("DNS label", rf"(?<![A-Za-z0-9-]){re.escape(ls)}\.(?=[A-Za-z0-9-]+\.[A-Za-z])",
+                          f"{ls}.", f"{ld}." if ld else ""))
+    vs, vd = learn(src), learn(dst)
+    unknown = []
+    for k in vs:
+        if k in vd:
+            add(k, vs[k], vd[k])
+        else:
+            unknown.append((k, vs[k]))
+    add("env name", src, dst)
+    add("env name", src.title(), dst.title())
+    if src.upper() != src:
+        add("env name", src.upper(), dst.upper())
+    pairs.sort(key=lambda p: -len(p[2]))
+    return pairs, vs, vd, unknown
+
+
+def replacer(pairs):
+    rx = re.compile("|".join(f"(?P<g{i}>{p[1]})" for i, p in enumerate(pairs)))
+    hits = collections.Counter()
+
+    def sub(text):
+        def one(m):
+            i = int(m.lastgroup[1:])
+            hits[i] += 1
+            return pairs[i][3]
+        return rx.sub(one, text)
+    return sub, hits
+
+
+# ---------- stacks --------------------------------------------------------------------------------------------
+def resolve_sources(args):
+    stacks = []
+    for a in args:
+        cand = [a, os.path.join(REPO, a), os.path.join(os.getcwd(), a)]
+        p = next((os.path.realpath(c) for c in cand if os.path.isdir(c)), None)
+        if not p:
+            die(f"not a folder: {a}")
+        tracked = [f for f in git("ls-files", "--", rel_repo(p)).splitlines()]
+        dirs = sorted({os.path.dirname(f) for f in tracked if f.endswith(".tf")})
+        if not dirs:
+            die(f"no tracked .tf files under {a}")
+        stacks += [os.path.join(REPO, d) for d in dirs]
+    stacks = sorted(set(stacks))
+    envs = {_tf.env_of(s) for s in stacks}
+    if None in envs or len(envs) != 1:
+        die("all stacks must be inside one environment's LIVE_DIR (" +
+            ", ".join(f"{e}: {cfg.per_env('LIVE_DIR', e)}" for e in cfg.envs) + ")")
+    return envs.pop(), stacks
+
+
+def stack_files(stack, all_stacks):
+    nested = [s for s in all_stacks if s != stack and s.startswith(stack + os.sep)]
+    out = []
+    for f in git("ls-files", "--", rel_repo(stack)).splitlines():
+        full = os.path.join(REPO, f)
+        if not any(full.startswith(n + os.sep) for n in nested):
+            out.append(full)
+    return out
+
+
+def latest_tags():
+    best = {}
+    for t in git("tag", "-l", "*-v*").split():
+        m = re.fullmatch(r"(.+)-v(\d+)\.(\d+)\.(\d+)", t)
+        if m:
+            v = tuple(int(x) for x in m.groups()[1:])
+            if v > best.get(m[1], (-1,)):
+                best[m[1]] = v
+    return best
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("items", nargs="+", metavar="stack... to-env")
+    ap.add_argument("--write", action="store_true")
+    ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--diff", action="store_true")
+    a = ap.parse_args()
+    if len(a.items) < 2:
+        die("give at least one stack and the target environment")
+    dst = cfg.check_env(a.items[-1])
+    src, stacks = resolve_sources(a.items[:-1])
+    if src == dst:
+        die(f"stacks are already in {dst}")
+    src_live, dst_live = os.path.realpath(cfg.live_dir(src)), os.path.realpath(cfg.live_dir(dst))
+    pairs, vs, vd, unknown = build_map(src, dst)
+    sub, hits = replacer(pairs)
+    review = [("(config)", 0, f"no {k} value known for {dst}: '{v}' would be copied as it is. Set "
+                              f"PROMOTE_VALUE_{k.replace(' ', '_')}_{dst} in {cfg.path}", "") for k, v in unknown]
+    src_words = [p for p in pairs if p[0] in ("env name", "DNS label") or p[0] in vs]
+    leftover_rx = re.compile("|".join(p[1] for p in src_words)) if src_words else None
+    dst_acct = cfg.account(dst)
+    other_accts = {cfg.account(e) for e in cfg.envs if e != dst} - {None}
+    newest = latest_tags()
+    rels = [os.path.relpath(s, src_live).replace(os.sep, "/") for s in stacks]
+
+    print(f"{C['b']}promote {src} -> {dst}{C['0']}  ({len(stacks)} stack{'s' if len(stacks) > 1 else ''})")
+    plan = []
+    for stack, rel in zip(stacks, rels):
+        target = os.path.join(dst_live, rel)
+        exists = os.path.isdir(target)
+        files, changed = [], 0
+        for f in stack_files(stack, stacks):
+            out = os.path.join(target, os.path.relpath(f, stack))
+            raw = open(f, "rb").read()
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                files.append((f, out, raw, raw))
+                review.append((rel_repo(out), 0, "binary file copied unchanged", ""))
+                continue
+            before = sum(hits.values())
+            new = sub(text)
+            n = sum(hits.values()) - before
+            changed += n
+            files.append((f, out, raw, new.encode("utf-8")))
+            o_lines, n_lines = text.splitlines(), new.splitlines()
+            shown = rel_repo(out)
+            for i, line in enumerate(n_lines, 1):
+                old = o_lines[i - 1] if i - 1 < len(o_lines) else ""
+                if line != old and COMMENT.search(line):
+                    review.append((shown, i, "comment changed: still true?", line.strip()))
+                for m in AWS_ID.finditer(line):
+                    review.append((shown, i, f"AWS id {m[0]}: belongs to {src}?", line.strip()))
+                for m in ARN_ACCT.finditer(line):
+                    if m[1] != dst_acct:
+                        review.append((shown, i, f"ARN in account {m[1]}", line.strip()))
+                for m in ACCT.finditer(line):
+                    if m[0] in other_accts and not ARN_ACCT.search(line):
+                        review.append((shown, i, f"account id {m[0]} of another environment", line.strip()))
+                if IP.search(line) and not COMMENT.match(line):
+                    review.append((shown, i, "IP / CIDR: right for " + dst + "?", line.strip()))
+                if leftover_rx and leftover_rx.search(line):
+                    review.append((shown, i, f"still mentions {src}", line.strip()))
+                for m in PIN.finditer(line):
+                    have, top = tuple(int(x) for x in m.groups()[1:]), newest.get(m[1])
+                    if top and top > have:
+                        review.append((shown, i, f"pin {m[1]}-v{'.'.join(map(str, have))}: newer "
+                                                 f"{m[1]}-v{'.'.join(map(str, top))} exists", ""))
+            if a.diff and raw != new.encode("utf-8"):
+                for d in difflib.unified_diff(o_lines, n_lines, rel_repo(f), shown, n=0, lineterm=""):
+                    print(f"    {C['dim']}{d}{C['0']}")
+            m = BACKEND_KEY.findall(new)
+            if m:
+                own = next((k for k in m if k.endswith("/" + rel)), None)
+                prefix = own[: -len(rel) - 1] if own else None
+                for k in m:
+                    if prefix and k.startswith(prefix + "/") and k != own:
+                        up = k[len(prefix) + 1:]
+                        if not os.path.isdir(os.path.join(dst_live, up)) and up not in rels:
+                            review.append((shown, 0, f"remote state '{up}' has no stack in {dst}", ""))
+        state = "exists" if exists else "new"
+        if exists:
+            same = sum(1 for _, o, _, b in files if os.path.isfile(o) and open(o, "rb").read() == b)
+            state += f", {len(files) - same} of {len(files)} files differ"
+        print(f"  {rel_repo(target):<80} {state}  ({len(files)} files, {changed} values replaced)")
+        plan.append((rel, target, exists, files))
+
+    print(f"\n{C['b']}Replacements{C['0']}")
+    for i, (label, _, x, y) in enumerate(pairs):
+        print(f"  {hits.get(i, 0):>4}  {label:<14} {x} -> {y or '(empty)'}")
+
+    # tracked docs only: the repo root and the two environment folders (not inside stacks)
+    names = [r.rsplit("/", 1)[-1] for r in rels]
+    docs = [f for f in git("ls-files", "*.md").splitlines()
+            if "/" not in f or os.path.dirname(os.path.join(REPO, f)) in (src_live, dst_live)]
+    for d in docs:
+        txt = open(os.path.join(REPO, d), encoding="utf-8", errors="replace").read()
+        full = os.path.dirname(os.path.join(REPO, d))
+        if full == dst_live:
+            miss = [n for n in names if n not in txt]
+            if miss:
+                review.append((d, 0, f"{dst} doc doesn't mention: {', '.join(miss)}", ""))
+        elif full != src_live:
+            hit = [n for n in names if n in txt]
+            if hit:
+                review.append((d, 0, f"mentions {', '.join(hit)}: check the {dst} entry", ""))
+
+    seen, uniq = set(), []
+    for r in review:
+        if r not in seen:
+            seen.add(r)
+            uniq.append(r)
+    if uniq:
+        print(f"\n{C['b']}Review{C['0']} ({len(uniq)})")
+        for f, ln, why, line in uniq:
+            loc = f"{f}:{ln}" if ln else f
+            print(f"  {C['warn']}{why}{C['0']}\n      {loc}" + (f"\n      {C['dim']}{line[:160]}{C['0']}" if line else ""))
+
+    if a.write:
+        blocked = [r for r, t, e, _ in plan if e and not a.overwrite]
+        if blocked:
+            die("target exists (use --overwrite): " + ", ".join(blocked))
+        for _, target, _, files in plan:
+            for _, out, _, data in files:
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                with open(out, "wb") as fh:
+                    fh.write(data)
+        print(f"\n{C['ok']}written{C['0']}: {len(plan)} stack(s) in {rel_repo(dst_live)}")
+
+    rc = 1 if uniq else 0
+    if a.check:
+        rc = max(rc, checks(dst, [t for _, t, _, _ in plan]))
+    if not a.write:
+        print(f"\n{C['dim']}dry run; add --write to create the files{C['0']}")
+    return rc
+
+
+def checks(env, targets):
+    print(f"\n{C['b']}Checks{C['0']}")
+    rc = 0
+    missing = [t for t in targets if not os.path.isdir(t)]
+    if missing:
+        print(f"  {C['bad']}not written yet{C['0']}: {', '.join(rel_repo(m) for m in missing)}")
+        return 2
+    r = _tf.run(["terraform", "fmt", "-check", "-recursive", "-diff"] + targets, REPO, os.environ.copy())
+    print(f"  fmt       {C['ok'] + 'ok' if r.returncode == 0 else C['bad'] + 'needs terraform fmt'}{C['0']}")
+    rc = rc if r.returncode == 0 else 1
+    for t in targets:
+        penv = _tf.tf_env(env, data_dir_for=t)
+        i = _tf.run(["terraform", "init", "-backend=false", "-input=false", "-no-color"], t, penv)
+        v = i if i.returncode else _tf.run(["terraform", "validate", "-no-color"], t, penv)
+        ok = v.returncode == 0
+        rc = rc if ok else 2
+        why = "" if ok else "  " + _tf.first_error(v.stdout + v.stderr, cfg.profile(env))
+        print(f"  validate  {C['ok'] + 'ok' if ok else C['bad'] + 'FAILED'}{C['0']}  {rel_repo(t)}{why}")
+    for key in ("STACK_CHECK_CMD", "STACK_ORDER_CMD"):
+        cmd = cfg.raw.get(key)
+        if not cmd:
+            continue
+        args = cmd.split() + ([rel_repo(t) for t in targets] if key == "STACK_ORDER_CMD" else [])
+        if args[0].endswith(".sh"):
+            args = ["bash"] + args
+        r = subprocess.run(args, cwd=REPO, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        rc = rc if r.returncode == 0 else max(rc, 1)
+        tail = (r.stdout + r.stderr).strip().splitlines()[-8:]
+        print(f"  {key.split('_')[1].lower():<9} {C['ok'] + 'ok' if r.returncode == 0 else C['bad'] + 'FAILED'}"
+              f"{C['0']}  {' '.join(args)}")
+        for line in tail:
+            print(f"      {line}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+ 
