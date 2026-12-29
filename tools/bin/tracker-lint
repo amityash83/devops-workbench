@@ -1,0 +1,202 @@
+#!/usr/bin/python3 -I
+"""tracker-lint: find rows of the work tracker that are out of date. Read-only (never edits the tracker).
+
+  tracker-lint                  # the "Active work" table of the tracker
+  tracker-lint --checks         # also run ticket-checks for the ticket keys in it (slower)
+  tracker-lint --json
+
+Tracker: TRACKER_FILE in the workbench config (default <IAC_REPO>/WORK_STATUS.md). Rows are the markdown table
+under the first "## Active work" heading. Per row it looks at:
+  * PR numbers (#123, of the IAC_REPO's GitHub repo; one `gh pr list` call): merged or closed PRs that the row
+    still lists as work to do (in its "next step" cell, or next to words like commit / push / merge / review)
+  * branch names (`feat/...`, `fix/...`, `ci/...`, `chore/...`, `docs/...`, `refactor/...`, in backticks):
+    merged into the default branch, pushed although the row says uncommitted / not pushed, or gone everywhere
+  * the "(updated YYYY-MM-DD)" date in the heading: older than --stale-days (default 7)
+  * with --checks: ticket keys whose ticket-checks verdict is closable / split / confirm
+Exit: 0 nothing found, 1 rows to update, 2 error.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+from _cfg import cfg  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+BRANCH = re.compile(r"`((?:feat|fix|ci|chore|docs|refactor|test|perf|build)/[A-Za-z0-9._/-]+)`")
+PR = re.compile(r"(?<![\w/])#(\d{2,5})\b")
+KEY = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
+TODO_WORDS = re.compile(r"\b(commit|push|merge|open (?:a )?PR|PR to merge|review|uncommitted|not committed)\b", re.I)
+UNCOMMITTED = re.compile(r"\b(uncommitted|not committed|not pushed|unpushed)\b", re.I)
+
+
+def die(msg):
+    print(f"tracker-lint: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def run(cmd, cwd):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return r.returncode, r.stdout
+
+
+def table(path):
+    """(updated date or None, [(item, [cells])]) of the first table under '## Active work'."""
+    lines = open(path, encoding="utf-8").read().splitlines()
+    start = next((i for i, ln in enumerate(lines) if re.match(r"^##\s+Active work", ln, re.I)), None)
+    if start is None:
+        die(f"no '## Active work' heading in {path}")
+    m = re.search(r"updated (\d{4}-\d{2}-\d{2})", lines[start])
+    updated = dt.date.fromisoformat(m[1]) if m else None
+    rows, header_seen = [], False
+    for ln in lines[start + 1:]:
+        if ln.startswith("## ") or ln.strip() == "---":
+            break
+        if not ln.startswith("|"):
+            continue
+        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        if not header_seen:
+            header_seen = True
+            continue
+        if set("".join(cells)) <= set("-: "):
+            continue
+        rows.append((cells[0], cells))
+    return updated, rows
+
+
+def prs(repo):
+    if not shutil.which("gh"):
+        return None, "gh not found"
+    code, out = run(["gh", "pr", "list", "--state", "all", "--limit", "400",
+                     "--json", "number,state,mergedAt,closedAt,title"], repo)
+    if code:
+        return None, "gh pr list failed (gh auth login?)"
+    return {p["number"]: p for p in json.loads(out)}, None
+
+
+def branches(repo):
+    code, out = run(["git", "ls-remote", "--heads", "origin"], repo)
+    remote = {ln.split("refs/heads/", 1)[1] for ln in out.splitlines() if "refs/heads/" in ln} if code == 0 else None
+    _, out = run(["git", "for-each-ref", "--format=%(refname:short)", "refs/heads"], repo)
+    local = set(out.split())
+    _, default = run(["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"], repo)
+    return remote, local, (default.strip() or "origin/main")
+
+
+def branch_state(repo, ref, default, merge_parents):
+    """merged | empty (no commits of its own: work not committed yet) | open."""
+    code, tip = run(["git", "rev-parse", ref], repo)
+    if code:
+        return "open"
+    tip = tip.strip()
+    if run(["git", "merge-base", "--is-ancestor", ref, default], repo)[0] != 0:
+        return "open"
+    # Merge-commit workflow: a merged branch tip is a merge parent of some commit on the default branch.
+    # A tip that is on the default branch without that is a branch with no commits of its own yet.
+    return "merged" if tip in merge_parents else "empty"
+
+
+def merge_parents(repo, default):
+    _, out = run(["git", "log", default, "--merges", "--since=180.days", "--format=%P"], repo)
+    return {p for ln in out.splitlines() for p in ln.split()[1:]}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--checks", action="store_true")
+    ap.add_argument("--stale-days", type=int, default=7)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    repo = os.path.expanduser(cfg.repo)
+    path = os.path.expanduser(cfg.get("TRACKER_FILE", os.path.join(repo, "WORK_STATUS.md")))
+    if not os.path.isfile(path):
+        die(f"{path} not found (TRACKER_FILE in the workbench config)")
+    updated, rows = table(path)
+    run(["git", "fetch", "-q", "origin"], repo)  # updates remote refs only (working tree untouched): current merge checks
+    pr_map, pr_err = prs(repo)
+    remote, local, default = branches(repo)
+
+    verdicts = {}
+    if a.checks:
+        keys = sorted({k for _, cells in rows for k in KEY.findall(cells[0])})
+        if keys:
+            code, out = run([sys.executable, os.path.join(BIN, "ticket-checks"), "--json", *keys], repo)
+            if code == 0:
+                verdicts = {t["key"]: t for t in json.loads(out)}
+
+    findings = []
+    notes = []
+    if pr_err:
+        notes.append(f"PRs not checked: {pr_err}")
+    if remote is None:
+        notes.append("remote branches not checked (git ls-remote failed)")
+    if updated and (dt.date.today() - updated).days > a.stale_days:
+        findings.append({"item": "(heading)", "text": f"'updated {updated}' is {(dt.date.today() - updated).days} days old"})
+    parents = merge_parents(repo, default)
+    for item, cells in rows:
+        text = " | ".join(cells)
+        nxt = cells[2] if len(cells) > 2 else ""
+        out = []
+        for n in sorted({int(x) for x in PR.findall(text)}):
+            p = (pr_map or {}).get(n)
+            if not p or p["state"] == "OPEN":
+                continue
+            when = (p.get("mergedAt") or p.get("closedAt") or "")[:10]
+            listed = False
+            for cell in cells:  # words count only within the same cell
+                for m in re.finditer(rf"#{n}\b", cell):
+                    around = cell[max(0, m.start() - 50): m.end() + 50]
+                    if re.search(rf"#{n}\W{{0,3}}(?:is |was |got )?(?:merged|closed)", around, re.I):
+                        continue  # the row already says so
+                    if cell is nxt or TODO_WORDS.search(around):
+                        listed = True
+            if listed:
+                out.append(f"PR #{n} is {p['state'].lower()} ({when}) but the row still lists it as work to do")
+        for b in sorted(set(BRANCH.findall(text))):
+            on_remote = remote is not None and b in remote
+            ref = f"origin/{b}" if on_remote else b
+            st = branch_state(repo, ref, default, parents) if (on_remote or b in local) else None
+            where = "" if on_remote else "local "
+            if st == "merged":
+                out.append(f"{where}branch {b} is merged into {default}")
+            elif on_remote and UNCOMMITTED.search(text) and st == "open":
+                out.append(f"branch {b} is pushed, but the row says uncommitted / not pushed")
+            elif st == "empty" and not UNCOMMITTED.search(text):
+                out.append(f"{where}branch {b} has no commits of its own (work not committed yet?)")
+            elif st is None and remote is not None:
+                out.append(f"branch {b} no longer exists (local or remote): merged and deleted, or renamed?")
+        for k in sorted(set(KEY.findall(cells[0]))):
+            v = verdicts.get(k)
+            if v and v["verdict"] in ("closable", "split", "confirm"):
+                out.append(f"{k}: ticket-checks says {v['verdict']} ({v['why']})")
+        findings += [{"item": item, "text": t} for t in out]
+
+    if a.json:
+        print(json.dumps({"tracker": path, "rows": len(rows), "findings": findings, "notes": notes}, indent=1))
+    else:
+        print(f"{C['b']}tracker-lint{C['0']}  {path}  ({len(rows)} rows)")
+        for n in notes:
+            print(f"  {C['dim']}· {n}{C['0']}")
+        if not findings:
+            print(f"  {C['ok']}✓ nothing out of date found{C['0']}")
+        last = None
+        for f in findings:
+            if f["item"] != last:
+                print(f"  {C['b']}{f['item'][:70]}{C['0']}")
+                last = f["item"]
+            print(f"    {C['warn']}!{C['0']} {f['text']}")
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+ 
