@@ -1,0 +1,409 @@
+#!/usr/bin/python3 -I
+"""promotion-status: what is promoted where, and which build each environment really runs (read-only).
+
+  promotion-status <repo>                    # commits in the first env's branch not yet in the later ones,
+                                             # + the image each env runs (ECS services and scheduled ECS jobs)
+  promotion-status <repo> --commit <sha>     # also: is this commit in each branch, and in the running image?
+  promotion-status <repo> --limit 20         # commits listed per branch (default 5; the count is always full)
+  promotion-status <repo> --env preprod      # live check of these envs only (repeatable)
+  promotion-status <repo> --no-fetch         # don't run `git fetch origin` first
+  promotion-status <repo> --json
+
+<repo>: a local clone (path), or a folder name under REPOS_DIR (default: the folder that holds IAC_REPO).
+
+How it maps an image back to a commit (the build convention, read from the repo's .github/workflows):
+a build job with `image_tag: ${{ github.run_number }}`, `environment: <env>`, `image_name: <name>` and
+`branch_name: <branch>` pushes `<registry>/<name>-<env>:<run number>` built from <branch>. So:
+  - env -> branch: branch_name of that env's build (override: PROMOTION_BRANCH_<env> in the config)
+  - running image: task definitions of the env's ECS services (primary deployment) and of EventBridge rules
+    with an ECS target, whose image is <name>-<env> or <name>
+  - tag -> commit: the build workflow's run with that run number (GitHub API). If the run was started from
+    <branch>, its head commit is used; if it was started from another branch (manual run), the build still
+    checked out <branch>, so the commit is <branch>'s tip when the run started (shown with "≈").
+Branch comparisons use `git log --cherry-pick --no-merges`, so cherry-picked commits count as promoted.
+
+Changes anything? No. `git fetch origin` updates the clone's remote-tracking branches only (skip: --no-fetch).
+Exit: 0 everything promoted and each env runs its branch tip, 1 something pending (commits not promoted,
+an env runs an older build, a newer build was not deployed, or --commit isn't live everywhere its image runs),
+2 could not check (repo not found, AWS / GitHub error, a tag that can't be mapped to a build).
+"""
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import json
+import os
+import re
+import sys
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError, ProfileNotFound
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+import _gh  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+UTC = dt.timezone.utc
+problems = []  # things that could not be checked -> exit 2
+
+
+def tlocal(t):
+    if not t:
+        return "-"
+    if isinstance(t, str):
+        t = dt.datetime.fromisoformat(t.replace("Z", "+00:00"))
+    return t.astimezone(cfg.tz).strftime("%d %b %H:%M")
+
+
+def die(msg):
+    print(f"promotion-status: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def git(repo, *args):
+    r = _gh.git(repo, *args)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+# ---------------------------------------------------------------- repo + build convention
+def find_repo(arg):
+    p = os.path.expanduser(arg)
+    if not os.path.isdir(p):
+        base = cfg.get("REPOS_DIR", os.path.dirname(cfg.repo.rstrip("/\\")))
+        p = os.path.join(base, arg)
+    if not os.path.isdir(p) or git(p, "rev-parse", "--git-dir") is None:
+        die(f"{arg}: not a git clone (nor a folder under REPOS_DIR)")
+    return os.path.realpath(p)
+
+
+def literal(chunk, key):
+    m = re.search(rf"^\s*{key}:\s*[\"']?([^\s\"'#]+)", chunk, re.M)
+    return m[1] if m and "${{" not in m[1] else None
+
+
+def build_jobs(repo, refs):
+    """{(env, image_name): {"file", "branch"}} from the workflows on the given refs (first ref wins)."""
+    out = {}
+    for ref in refs:
+        names = git(repo, "ls-tree", "--name-only", f"{ref}:.github/workflows")
+        for fn in (names or "").splitlines():
+            if not fn.endswith((".yml", ".yaml")):
+                continue
+            text = git(repo, "show", f"{ref}:.github/workflows/{fn}") or ""
+            parts = re.split(r"^\s*uses:", text, flags=re.M)
+            for chunk in parts[1:]:
+                if not re.search(r"image_tag:\s*[\"']?\$\{\{\s*github\.run_number\s*\}\}", chunk):
+                    continue
+                env, img, br = literal(chunk, "environment"), literal(chunk, "image_name"), literal(chunk, "branch_name")
+                if env in cfg.envs and img:
+                    out.setdefault((env, img), {"file": fn, "branch": br})
+    return out
+
+
+def env_branches(repo, jobs):
+    """env -> branch (or None when the clone has no such branch)."""
+    out = {}
+    for env in cfg.envs:
+        b = cfg.raw.get(f"PROMOTION_BRANCH_{env}") or next((j["branch"] for (e, _), j in sorted(jobs.items()) if e == env and j["branch"]), None)
+        cands = [b] if b else [env] + (["main", "master"] if env == cfg.envs[-1] else [])
+        out[env] = next((c for c in cands if git(repo, "rev-parse", "--verify", "--quiet", f"origin/{c}")), None)
+    return out
+
+
+def log(repo, rng, limit=None):
+    fmt = "%h\x1f%cI\x1f%s"
+    args = ["log", "--cherry-pick", "--right-only", "--no-merges", f"--format={fmt}", rng]
+    rows = [l.split("\x1f") for l in (git(repo, *args) or "").splitlines() if l]
+    return [{"sha": s, "date": d, "subject": t} for s, d, t in rows]
+
+
+def contains(repo, built, commit):
+    """Is commit (or a cherry-pick of it) in built's history?"""
+    if _gh.git(repo, "merge-base", "--is-ancestor", commit, built).returncode == 0:
+        return True
+    out = git(repo, "cherry", built, commit, f"{commit}^") or ""
+    return out.startswith("-")
+
+
+# ---------------------------------------------------------------- live images
+def ecs_targets(env, image_names):
+    """[{kind, name, td, image, tag, rolling}] for services and scheduled jobs that run one of the images."""
+    sess = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region)
+    bc = Config(retries={"max_attempts": 8, "mode": "adaptive"})
+    ecs, ev = sess.client("ecs", config=bc), sess.client("events", config=bc)
+    cluster = cfg.cluster(env)
+    found = []  # (kind, name, td_arn, rolling)
+    arns = []
+    for page in ecs.get_paginator("list_services").paginate(cluster=cluster):
+        arns += page["serviceArns"]
+    for i in range(0, len(arns), 10):
+        for s in ecs.describe_services(cluster=cluster, services=arns[i:i + 10])["services"]:
+            if s["status"] != "ACTIVE":
+                continue
+            prim = next((d for d in s["deployments"] if d["status"] == "PRIMARY"), {})
+            found.append(("service", s["serviceName"], s["taskDefinition"],
+                          len(s["deployments"]) > 1 or prim.get("rolloutState") not in (None, "COMPLETED")))
+    cl = ecs.describe_clusters(clusters=[cluster])["clusters"]
+    rule_names = []
+    if cl:  # only rules whose target is this cluster (an ECS target's Arn is the cluster ARN)
+        for page in ev.get_paginator("list_rule_names_by_target").paginate(TargetArn=cl[0]["clusterArn"]):
+            rule_names += page["RuleNames"]
+    for rn in rule_names:
+        r = ev.describe_rule(Name=rn)
+        for t in ev.list_targets_by_rule(Rule=rn)["Targets"]:
+            if t.get("EcsParameters"):
+                found.append(("job" if r.get("State") == "ENABLED" else "job (disabled)", rn,
+                              t["EcsParameters"]["TaskDefinitionArn"], False))
+    tds, out = {}, []
+    for kind, name, td_arn, rolling in found:
+        if td_arn not in tds:
+            tds[td_arn] = ecs.describe_task_definition(taskDefinition=td_arn)["taskDefinition"]
+        for c in tds[td_arn]["containerDefinitions"]:
+            img = c.get("image", "")
+            repo_part, _, tag = img.rpartition(":") if "@" not in img else (img.split("@")[0], "", "")
+            base = repo_part.rsplit("/", 1)[-1]
+            for n in image_names:
+                if base in (f"{n}-{env}", n):
+                    out.append({"kind": kind, "name": name, "task_definition": td_arn.rsplit("/", 1)[-1],
+                                "image": img, "image_name": n, "tag": tag, "rolling": rolling})
+    return out
+
+
+# ---------------------------------------------------------------- GitHub runs
+class Runs:
+    def __init__(self, slug):
+        self.slug, self.cache = slug, {}
+        self.gh, self.note = _gh.client("promotion-status")
+
+    def list(self, wf_file, need=None):
+        """Runs of a workflow, newest first; pages until run number `need` is reached (max 5 pages)."""
+        runs = self.cache.get(wf_file, [])
+        if runs and (need is None or runs[-1]["run_number"] <= need):
+            return runs
+        runs, url = [], f"repos/{self.slug}/actions/workflows/{_gh.q(wf_file)}/runs?per_page=100"
+        for _ in range(5):
+            self.gh.last_link = ""
+            data, st = self.gh.get(url)
+            if data is None:
+                problems.append(f"GitHub runs of {wf_file}: {self.gh.last_error}")
+                break
+            runs += data.get("workflow_runs", [])
+            m = re.search(r'<([^>]+)>;\s*rel="next"', self.gh.last_link)
+            if not m or need is None or (runs and runs[-1]["run_number"] <= need):
+                break
+            url = m[1]
+        self.cache[wf_file] = runs
+        return runs
+
+
+def job_summary(runs, run):
+    """'image built ✓, deploy ✗' for a run that did not succeed (jobs named *deploy* vs the rest)."""
+    data, _ = runs.gh.get(f"repos/{runs.slug}/actions/runs/{run['id']}/jobs?per_page=100")
+    if not data:
+        return None
+    jobs = data.get("jobs", [])
+    dep = [j for j in jobs if "deploy" in j["name"].lower() and j["conclusion"] != "skipped"]
+    bld = [j for j in jobs if "deploy" not in j["name"].lower()]
+    part = lambda js: "✓" if js and all(j["conclusion"] == "success" for j in js) else \
+        "…" if any(j["status"] != "completed" for j in js) else "✗"
+    return f"image built {part(bld)}" + (f", deploy {part(dep)}" if dep else ", no deploy job ran")
+
+
+def built_commit(repo, run, branch):
+    """(sha, exact) of what a build run checked out."""
+    if run["head_branch"] == branch:
+        return run["head_sha"][:7], True
+    when = run.get("run_started_at") or run["created_at"]
+    sha = git(repo, "rev-list", "-1", "--first-parent", f"--before={when}", f"origin/{branch}")
+    return (sha[:7] if sha else None), False
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("repo")
+    ap.add_argument("--commit", "-c", help="also check where this commit is (branches and running images)")
+    ap.add_argument("--env", action="append", help="live check of this env only (repeatable)")
+    ap.add_argument("--limit", type=int, default=5, help="commits listed per branch (default 5)")
+    ap.add_argument("--no-fetch", action="store_true", help="don't git fetch origin first")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    repo = find_repo(a.repo)
+    name = os.path.basename(repo)
+    fetched = False
+    if not a.no_fetch:
+        fetched = _gh.git(repo, "fetch", "--quiet", "origin").returncode == 0
+        if not fetched:
+            problems.append("git fetch origin failed (showing the clone's last fetched state)")
+    default = _gh.default_branch(repo)
+    commit = None
+    if a.commit:
+        commit = git(repo, "rev-parse", "--verify", "--quiet", f"{a.commit}^{{commit}}")
+        if not commit:
+            die(f"commit {a.commit} not found in {name} (fetched: {fetched})")
+
+    refs = [default] if default else []
+    refs += [f"origin/{e}" for e in cfg.envs if git(repo, "rev-parse", "--verify", "--quiet", f"origin/{e}")]
+    jobs = build_jobs(repo, refs)
+    branches = env_branches(repo, jobs)
+    images = sorted({img for (_, img) in jobs})
+    chain = [e for e in cfg.envs if branches[e]]
+    first = chain[0] if chain else None
+    pending = 0
+
+    # -- branches
+    promo = []
+    for env in chain[1:]:
+        rows = log(repo, f"origin/{branches[env]}...origin/{branches[first]}")
+        promo.append({"env": env, "branch": branches[env], "missing": len(rows), "commits": rows[:a.limit]})
+        pending += bool(rows)
+
+    # -- live
+    envs = [cfg.check_env(e) for e in a.env] if a.env else list(cfg.envs)
+    live = {e: [] for e in envs}
+    if images:
+        with cf.ThreadPoolExecutor(max_workers=len(envs)) as pool:
+            futs = {pool.submit(ecs_targets, e, images): e for e in envs}
+            for f in cf.as_completed(futs):
+                e = futs[f]
+                try:
+                    live[e] = f.result()
+                except (BotoCoreError, ClientError, ProfileNotFound) as x:
+                    problems.append(f"{e}: AWS: {x}")
+                    live[e] = None
+
+    slug = _gh.owner_repo(repo)
+    runs = Runs(slug) if slug and images else None
+    if runs and runs.note:
+        problems.append(runs.note)
+    latest = {}
+    for env in envs:
+        for t in live[env] or []:
+            job = jobs.get((env, t["image_name"]))
+            br = branches.get(env)
+            t["build"] = None
+            if not job or not t["tag"].isdigit() or not runs:
+                problems.append(f"{env} {t['name']}: tag {t['tag'] or '?'} can't be mapped to a build")
+                continue
+            rs = runs.list(job["file"], int(t["tag"]))
+            latest.setdefault((env, job["file"]), rs[0] if rs else None)
+            run = next((r for r in rs if r["run_number"] == int(t["tag"])), None)
+            if not run:
+                problems.append(f"{env} {t['name']}: no run #{t['tag']} of {job['file']}")
+                continue
+            sha, exact = built_commit(repo, run, job["branch"] or br)
+            b = {"workflow": job["file"], "run": run["run_number"], "url": run["html_url"], "event": run["event"],
+                 "started_from": run["head_branch"], "conclusion": run["conclusion"],
+                 "started": run.get("run_started_at") or run["created_at"], "commit": sha, "exact": exact,
+                 "branch": job["branch"] or br}
+            if sha and br:
+                b["behind_branch"] = int(git(repo, "rev-list", "--count", "--no-merges", f"{sha}..origin/{br}") or 0)
+                pending += b["behind_branch"] > 0
+            if commit and sha:
+                b["has_commit"] = contains(repo, sha, commit)
+                pending += not b["has_commit"]
+            nl = latest.get((env, job["file"]))
+            if nl and nl["run_number"] > run["run_number"]:
+                b["newer_build"] = {"run": nl["run_number"], "conclusion": nl["conclusion"] or nl["status"],
+                                    "event": nl["event"], "started_from": nl["head_branch"],
+                                    "sha": nl["head_sha"][:7], "started": nl.get("run_started_at") or nl["created_at"],
+                                    "url": nl["html_url"]}
+                if nl["conclusion"] != "success":
+                    b["newer_build"]["jobs"] = job_summary(runs, nl)
+                pending += 1
+            t["build"] = b
+    idle = {}  # env with a build workflow but nothing running: its latest build
+    for (env, img), job in sorted(jobs.items()):
+        if env in envs and live.get(env) == [] and runs and env not in idle:
+            rs = runs.list(job["file"])
+            if rs:
+                r = rs[0]
+                idle[env] = {"workflow": job["file"], "run": r["run_number"], "conclusion": r["conclusion"] or r["status"],
+                             "started": r.get("run_started_at") or r["created_at"], "url": r["html_url"]}
+
+    in_branch = None
+    if commit:
+        in_branch = {e: contains(repo, f"origin/{branches[e]}", commit) for e in chain}
+
+    if a.json:
+        print(json.dumps({"repo": name, "github": slug, "fetched": fetched, "branches": branches, "images": images,
+                          "build_workflows": [{"env": e, "image_name": i, **j} for (e, i), j in sorted(jobs.items())],
+                          "not_promoted": promo, "running": live, "latest_build_where_idle": idle,
+                          "commit": {"sha": commit[:12], "in_branch": in_branch} if commit else None,
+                          "problems": problems}, indent=2, default=str))
+        return 2 if problems else 1 if pending else 0
+
+    # -- text
+    chain_txt = " → ".join(f"{branches[e]}" + ("" if branches[e] == e else f" ({e})") for e in chain)
+    print(f"{C['b']}promotion-status {name}{C['0']}  {C['dim']}{chain_txt} · "
+          f"{'fetched now' if fetched else 'not fetched'} · images: {', '.join(images) or 'none found'}{C['0']}")
+    if first:
+        print(f"\n{C['b']}Commits in {branches[first]} not yet in{C['0']}")
+        for p in promo:
+            col = C["ok"] if not p["missing"] else C["warn"]
+            print(f"  {p['branch']:<9} {col}{p['missing']}{C['0']}")
+            for c in p["commits"]:
+                print(f"    {C['dim']}{c['sha']} {c['date'][:10]}{C['0']} {c['subject'][:80]}")
+            if p["missing"] > len(p["commits"]):
+                print(f"    {C['dim']}… {p['missing'] - len(p['commits'])} more (--limit){C['0']}")
+    if not images:
+        print(f"\n{C['warn']}no build job with image_tag = github.run_number in .github/workflows: "
+              f"can't tell which image is this repo's{C['0']}")
+    else:
+        print(f"\n{C['b']}Running images{C['0']}  {C['dim']}(ECS services + scheduled ECS jobs){C['0']}")
+        for env in envs:
+            ts = live[env]
+            if ts is None:
+                print(f"  {env:<8} {C['bad']}AWS lookup failed{C['0']}")
+                continue
+            if not ts:
+                i = idle.get(env)
+                extra = f" · latest build #{i['run']} {i['conclusion']} {tlocal(i['started'])}" if i else ""
+                print(f"  {env:<8} {C['dim']}nothing runs {' / '.join(f'{i}-{env}' for i in images)}{extra}{C['0']}")
+            for t in sorted(ts, key=lambda x: (x["kind"], x["name"])):
+                b = t.get("build")
+                line = f"  {env:<8} {t['kind']} {t['name']}  {C['dim']}{t['task_definition']}{C['0']}  tag {t['tag'] or '?'}"
+                if t["rolling"]:
+                    line += f"  {C['warn']}(deployment rolling){C['0']}"
+                if b:
+                    src = (f"{b['branch']} {b['commit']}" if b["exact"] else
+                           f"≈ {b['branch']} {b['commit']} at {tlocal(b['started'])} (run started from {b['started_from']})")
+                    line += f" = build #{b['run']} {tlocal(b['started']) if b['exact'] else ''} {src}".replace("  ", " ")
+                    bb = b.get("behind_branch")
+                    if bb is not None:
+                        line += f"  {C['ok']}✓ {b['branch']} tip{C['0']}" if bb == 0 else f"  {C['warn']}✗ {bb} commit(s) behind {b['branch']}{C['0']}"
+                    if "has_commit" in b:
+                        line += f"  {C['ok']}has {commit[:7]}{C['0']}" if b["has_commit"] else f"  {C['bad']}no {commit[:7]}{C['0']}"
+                print(line)
+                if b and b.get("newer_build"):
+                    n = b["newer_build"]
+                    col = C["bad"] if n["conclusion"] not in ("success", "in_progress", "queued") else C["warn"]
+                    js = f" ({n['jobs']})" if n.get("jobs") else ""
+                    print(f"  {'':<8}   {col}newer build #{n['run']} {n['conclusion']}{js}{C['0']} {C['dim']}({n['event']} {n['started_from']} "
+                          f"{n['sha']}, {tlocal(n['started'])}) — not running · {n['url']}{C['0']}")
+    if commit:
+        bt = " ".join(f"{branches[e]} {'✓' if v else '✗'}" for e, v in in_branch.items())
+        rn = " ".join(f"{e} {'✓' if t['build']['has_commit'] else '✗'}" for e in envs for t in (live[e] or [])
+                      if t.get("build") and "has_commit" in t["build"])
+        print(f"\n{C['b']}Commit {commit[:7]}{C['0']}  in branch: {bt}  ·  in running image: {rn or 'nothing to check'}")
+    for p in problems:
+        print(f"{C['bad']}! {p}{C['0']}")
+    return 2 if problems else 1 if pending else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (BotoCoreError, ClientError) as e:
+        die(f"AWS: {e}")
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+ 
