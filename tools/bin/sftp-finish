@@ -1,5 +1,3 @@
-# sftp-finish
-
 #!/usr/bin/python3 -I
 """sftp-finish: what is still left to do on an AWS Transfer Family SFTP server after its Terraform apply. Read-only.
 
@@ -237,5 +235,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
- 
+    sys.exit(main()) 

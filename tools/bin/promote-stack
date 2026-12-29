@@ -1,5 +1,3 @@
-# promote-stack
-
 #!/usr/bin/python3 -I
 """promote-stack: copy Terraform live stacks from one environment to another, replacing the per-environment values.
 
@@ -375,4 +373,3 @@ def checks(env, targets):
 
 if __name__ == "__main__":
     sys.exit(main())
- 
