@@ -18,9 +18,14 @@ AWS per env (profile, cluster and region from ~/.config/workbench/config.env):
 Git (repo given by --repo, default IAC_REPO from the config):
   * remote branches not merged into origin/main, active in --branch-days (default 21):
     PR number (if any), ahead/behind, conflicts with main
-GitHub (token: GH_TOKEN / GITHUB_TOKEN, else GITHUB_TOKEN_FILE, mode 600; read-only token is enough):
+GitHub (token: GH_TOKEN / GITHUB_TOKEN, else GITHUB_TOKEN_FILE (mode 600), else the GitHub CLI login;
+read-only is enough):
   * open PRs: author, draft, review requested from you, failing / running checks
   * open "Terraform drift" issue
+  * apply workflow (APPLY_WORKFLOW, default terraform_apply.yaml; push runs on the default branch):
+    last finished run failed, stacks it didn't apply (failed / rejected / blocked by a failed upstream),
+    and plans waiting for approval in a running run (warn after 24h). Stacks a fail-fast run cancelled leave
+    no jobs, so for runs from before the per-stack rule only the failed stack itself is listed
   Without a token this part is skipped (no effect on the exit code). --no-github skips it.
 Own resources only (NAME_FILTER / ALARM_PREFIX_PATTERN): other workloads in shared accounts are skipped.
 
@@ -322,15 +327,73 @@ def git_part(repo, branch_days):
 
 # ---------------------------------------------------------------- GitHub
 def gh_token():
-    t = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if t:
-        return t.strip(), None
-    f = cfg.get("GITHUB_TOKEN_FILE", "~/.config/workbench/github-token")
-    if not os.path.isfile(f):
-        return None, None
-    if os.stat(f).st_mode & 0o077:
-        return None, f"{f} is readable by others — chmod 600 {f}"
-    return open(f).read().strip(), None
+    from _gh import token  # env, GITHUB_TOKEN_FILE, then `gh auth token`
+    return token()
+
+
+def apply_runs(api, slug, branch):
+    """Items about the apply workflow: last finished push run and, if one is running, approvals waiting.
+    Called-workflow jobs are named "<stack> / <job>" (plan, apply (needs approval), upstream ok)."""
+    wf = cfg.get("APPLY_WORKFLOW", "terraform_apply.yaml")
+    items, summ = [], {}
+    runs = api(f"/repos/{slug}/actions/workflows/{wf}/runs?branch={branch}&event=push&per_page=10")["workflow_runs"]
+    if not runs:
+        return items, {"apply": "no runs"}
+
+    def jobs_of(run):
+        out, page = [], 1
+        while True:
+            js = api(f"/repos/{slug}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100&page={page}")["jobs"]
+            out += js
+            if len(js) < 100 or page >= 10:
+                return out
+            page += 1
+
+    def stacks(jobs):
+        by = {}
+        for j in jobs:
+            if " / " in j["name"]:
+                st, part = j["name"].rsplit(" / ", 1)
+                by.setdefault(st, {})[part] = j
+        return by
+
+    def age(t):
+        return dt.datetime.now(UTC) - dt.datetime.fromisoformat(t.replace("Z", "+00:00"))
+
+    running = next((r for r in runs if r["status"] != "completed"), None)
+    done = next((r for r in runs if r["status"] == "completed"), None)
+    if done:
+        when = tlocal(dt.datetime.fromisoformat(done["updated_at"].replace("Z", "+00:00")))
+        bad = []
+        for st, p in stacks(jobs_of(done)).items():
+            up, plan, ap = p.get("upstream ok"), p.get("plan"), p.get("apply (needs approval)")
+            if up and up["conclusion"] == "failure":
+                bad.append(f"{st} (blocked)")
+            elif plan and plan["conclusion"] not in ("success", "skipped", None):
+                bad.append(f"{st} (plan {plan['conclusion']})")
+            elif ap and ap["conclusion"] not in ("success", "skipped", None):
+                bad.append(f"{st} (apply {'rejected' if not ap.get('steps') else ap['conclusion']})")
+            elif plan and plan["conclusion"] in ("skipped", None) and not (up and up["conclusion"] == "failure"):
+                bad.append(f"{st} (not run)")
+        summ["apply"] = f"last run {done['conclusion']} {when}"
+        if done["conclusion"] != "success" or bad:
+            shown = "; ".join(bad[:6]) + (f"; … {len(bad) - 6} more" if len(bad) > 6 else "")
+            items.append({"level": "warn", "area": "apply",
+                          "text": f"Terraform Apply {done['conclusion']} {when} (run {done['id']}): "
+                                  f"{len(bad)} stack(s) not applied{': ' + shown if bad else ''} — the next run "
+                                  f"after a merge picks them up; fix the cause first"})
+    if running:
+        waiting = [st for st, p in stacks(jobs_of(running)).items()
+                   if (p.get("apply (needs approval)") or {}).get("status") == "waiting"]
+        a = age(running["created_at"])
+        if waiting or running["status"] == "waiting":
+            lvl = "warn" if a > dt.timedelta(hours=24) else "info"
+            items.append({"level": lvl, "area": "apply",
+                          "text": f"Terraform Apply run {running['id']} waits for approval "
+                                  f"({', '.join(waiting[:3]) or 'a plan'}), started {int(a.total_seconds() // 3600)}h ago"})
+        else:
+            summ["apply_running"] = f"run {running['id']} {running['status']}"
+    return items, summ
 
 
 def github_part(repo):
@@ -339,7 +402,7 @@ def github_part(repo):
     out = {"items": [], "summary": {}, "error": None, "skipped": None}
     tok, err = gh_token()
     if not tok:
-        out["skipped"] = err or "no token (GH_TOKEN / GITHUB_TOKEN or GITHUB_TOKEN_FILE)"
+        out["skipped"] = err or "no token (GH_TOKEN / GITHUB_TOKEN, GITHUB_TOKEN_FILE, or 'gh auth login')"
         return out
     try:
         url = git(repo, "remote", "get-url", "origin").stdout.strip()
@@ -386,6 +449,10 @@ def github_part(repo):
             out["items"].append({"level": "warn", "area": "drift", "text": f"#{i['number']} {i['title']} (updated {tlocal(upd)})"})
         if not drift:
             out["summary"]["drift"] = "no open drift issue"
+        repo_info = api(f"/repos/{slug}")
+        a_items, a_summ = apply_runs(api, slug, repo_info.get("default_branch", "main"))
+        out["items"] += a_items
+        out["summary"].update(a_summ)
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")
         msg = json.loads(body).get("message", body) if body.startswith("{") else body
@@ -480,3 +547,4 @@ if __name__ == "__main__":
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)
+ 
