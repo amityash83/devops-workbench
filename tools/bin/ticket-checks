@@ -1,0 +1,223 @@
+#!/usr/bin/python3 -I
+"""ticket-checks: run the live checks listed per ticket and say which tickets can be closed. Read-only.
+
+  ticket-checks                 # every ticket in the checks file
+  ticket-checks KEY-1 KEY-2     # some tickets
+  ticket-checks --list          # tickets and checks, without running anything
+  ticket-checks --json
+
+Checks file: TICKET_CHECKS_FILE in the workbench config (default ~/.config/workbench/ticket-checks.conf;
+example: tools/ticket-checks.example.conf). Format:
+
+  [KEY-123] short title
+  - name :: command :: pattern     done when the output (stdout + stderr) matches the regex pattern
+  - name :: command :: !pattern    done when it does NOT match
+  - name :: command                done when the command exits 0
+  - name :: manual :: note         someone has to confirm it (shown, never "done")
+  - [prod] name :: ...             prod-only work: if only [prod] items are left, the ticket can be closed
+                                   by moving them to a follow-up ticket
+
+Commands run without a shell (no pipes, redirection or chaining) and must be read-only: a workbench script
+from READ_ONLY_SCRIPTS below, `aws <service> describe-*|list-*|get-*|head-*`, `gh pr|issue|run view|list`,
+`gh api` (GET only), or `git log|show|merge-base|rev-parse|ls-files|cat-file|diff`.
+Exit: 0 ran (whatever the verdicts), 2 error in the checks file.
+"""
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+from _cfg import cfg  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+READ_ONLY_SCRIPTS = {"sftp-finish", "sftp-activity", "svc-health", "svc-logs", "run-job", "secret-check",
+                     "encryption-report", "pr-status", "traffic-report", "db-activity", "api-endpoints",
+                     "drift-triage", "tf-plan-many", "daily-brief"}
+GIT_OK = {"log", "show", "merge-base", "rev-parse", "ls-files", "cat-file", "diff"}  # no branch/tag: they can write
+GH_OK = {("pr", "view"), ("pr", "list"), ("issue", "view"), ("issue", "list"), ("run", "view"), ("run", "list")}
+GH_WRITE_FLAGS = {"-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"}
+TIMEOUT = 300
+
+
+def die(msg):
+    print(f"ticket-checks: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def parse(path):
+    tickets, cur = {}, None
+    for n, line in enumerate(open(path, encoding="utf-8"), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r"^\[([A-Z][A-Z0-9]+-\d+)\]\s*(.*)$", s)
+        if m:
+            cur = tickets.setdefault(m[1], {"key": m[1], "title": m[2], "checks": []})
+            continue
+        if not s.startswith("- ") or cur is None:
+            die(f"{path}:{n}: expected '[KEY-1] title' or '- name :: command [:: pattern]'")
+        body = s[2:].strip()
+        prod = body.startswith("[prod]")
+        body = body[6:].strip() if prod else body
+        parts = [p.strip() for p in body.split(" :: ")]
+        if len(parts) < 2 or len(parts) > 3 or not parts[0] or not parts[1]:
+            die(f"{path}:{n}: use '- name :: command [:: pattern]'")
+        chk = {"name": parts[0], "prod": prod, "line": n}
+        if parts[1] == "manual":
+            chk.update(kind="manual", note=parts[2] if len(parts) == 3 else "")
+        else:
+            argv = shlex.split(parts[1])
+            why = refuse(argv, parts[1])
+            if why:
+                die(f"{path}:{n}: {why}")
+            pat = parts[2] if len(parts) == 3 else None
+            neg = bool(pat and pat.startswith("!"))
+            if pat:
+                try:
+                    re.compile(pat[1:] if neg else pat)
+                except re.error as e:
+                    die(f"{path}:{n}: bad pattern: {e}")
+            chk.update(kind="cmd", cmd=parts[1], argv=argv, pattern=pat[1:] if neg else pat, negate=neg)
+        cur["checks"].append(chk)
+    return tickets
+
+
+def refuse(argv, raw):
+    """Reason the command is not allowed, or None."""
+    if re.search(r"[;&|<>`$]", raw):
+        return "no shell operators ( ; & | < > ` $ ): one plain command per check"
+    if not argv:
+        return "empty command"
+    exe, rest = argv[0], argv[1:]
+    if exe in READ_ONLY_SCRIPTS:
+        if exe == "drift-triage" and "--comment" in rest:
+            return "drift-triage --comment writes to GitHub"
+        return None
+    if exe == "aws":
+        ops = [a for a in rest if not a.startswith("-")]
+        if len(ops) >= 2 and re.match(r"^(describe|list|get|head)-", ops[1]):
+            return None
+        return "aws: only describe-* / list-* / get-* / head-* operations"
+    if exe == "gh":
+        if rest[:1] == ["api"]:
+            return "gh api: GET only (no -X / -f / -F / --input)" if GH_WRITE_FLAGS & set(rest) else None
+        return None if tuple(rest[:2]) in GH_OK else "gh: only pr/issue/run view|list, or gh api (GET)"
+    if exe == "git":
+        sub = next((a for a in rest if not a.startswith("-")), "")
+        return None if sub in GIT_OK else f"git: only {', '.join(sorted(GIT_OK))}"
+    return f"'{exe}' is not an allowed read-only command"
+
+
+def runnable(argv):
+    exe = argv[0]
+    if exe in READ_ONLY_SCRIPTS:
+        path = os.path.join(BIN, exe)
+        first = open(path, encoding="utf-8", errors="replace").readline()
+        return ([sys.executable, path] if "python" in first else [shutil.which("bash") or "bash", path]) + argv[1:]
+    found = shutil.which(exe)
+    if not found:
+        raise FileNotFoundError(f"{exe} not found on PATH")
+    return [found] + argv[1:]
+
+
+def run_check(chk):
+    if chk["kind"] == "manual":
+        return {**chk, "status": "manual", "detail": chk["note"]}
+    try:
+        r = subprocess.run(runnable(chk["argv"]), capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=TIMEOUT, cwd=os.path.expanduser(cfg.repo))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {**chk, "status": "error", "detail": str(e)[:200]}
+    out = (r.stdout or "") + (r.stderr or "")
+    if chk["pattern"]:
+        m = re.search(chk["pattern"], out, re.M)
+        ok = (m is None) if chk["negate"] else (m is not None)
+        detail = (m[0].strip()[:160] if m else "") if not chk["negate"] else ("" if ok else m[0].strip()[:160])
+        if not ok and not detail:
+            last = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip()), "")
+            detail = f"expected /{chk['pattern']}/" + (f"; got: {last[:100]}" if len(out.strip().splitlines()) <= 2 and last else "")
+    else:
+        ok = r.returncode == 0
+        detail = f"exit {r.returncode}"
+    return {**chk, "status": "done" if ok else "todo", "detail": detail}
+
+
+def verdict(results):
+    """closable | split (only prod left) | confirm (only manual items left, then maybe split) | open."""
+    todo = [r for r in results if r["status"] in ("todo", "error")]
+    manual = [r for r in results if r["status"] == "manual"]
+    todo_np, manual_np = [r for r in todo if not r["prod"]], [r for r in manual if not r["prod"]]
+    prod_left = [r for r in todo + manual if r["prod"]]
+    if not todo and not manual:
+        return "closable", "every check passes"
+    if not todo_np and not manual_np:
+        return "split", "only prod items left: close it by moving them to a follow-up ticket"
+    if not todo_np:
+        why = "to confirm: " + "; ".join(r["name"] for r in manual_np)
+        return "confirm", why + ("; then split off the prod items" if prod_left else "")
+    return "open", f"{len(todo_np)} check(s) not done" + (f", {len(manual_np)} to confirm" if manual_np else "") + \
+        (f", {len(prod_left)} prod item(s)" if prod_left else "")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("keys", nargs="*")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    path = os.path.expanduser(cfg.get("TICKET_CHECKS_FILE", "~/.config/workbench/ticket-checks.conf"))
+    if not os.path.isfile(path):
+        die(f"{path} not found; start from {os.path.join(os.path.dirname(BIN), 'ticket-checks.example.conf')}")
+    tickets = parse(path)
+    keys = [k.upper() for k in a.keys] or list(tickets)
+    missing = [k for k in keys if k not in tickets]
+    if missing:
+        print(f"{C['warn']}no checks for: {', '.join(missing)}{C['0']} (add them to {path})", file=sys.stderr)
+    keys = [k for k in keys if k in tickets]
+
+    if a.list:
+        for k in keys:
+            t = tickets[k]
+            print(f"{C['b']}{k}{C['0']} {t['title']}")
+            for c in t["checks"]:
+                tag = "[prod] " if c["prod"] else ""
+                print(f"  - {tag}{c['name']}: {c.get('cmd') or 'manual: ' + c.get('note', '')}")
+        return 0
+
+    jobs = [(k, c) for k in keys for c in tickets[k]["checks"]]
+    with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        res = list(ex.map(lambda kc: (kc[0], run_check(kc[1])), jobs))
+    out = []
+    for k in keys:
+        rs = [r for kk, r in res if kk == k]
+        v, why = verdict(rs)
+        out.append({"key": k, "title": tickets[k]["title"], "verdict": v, "why": why,
+                    "checks": [{x: r.get(x) for x in ("name", "prod", "status", "detail", "cmd")} for r in rs]})
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return 0
+    mark = {"done": f"{C['ok']}done {C['0']}", "todo": f"{C['bad']}to do{C['0']}",
+            "manual": f"{C['warn']}confirm{C['0']}", "error": f"{C['bad']}error{C['0']}"}
+    vcol = {"closable": C["ok"], "split": C["warn"], "confirm": C["warn"], "open": C["dim"]}
+    for t in out:
+        print(f"{C['b']}{t['key']}{C['0']} {t['title']}  {vcol[t['verdict']]}{t['verdict']}{C['0']}: {t['why']}")
+        for c in t["checks"]:
+            tag = "[prod] " if c["prod"] else ""
+            print(f"  {mark[c['status']]}  {tag}{c['name']}" + (f"  {C['dim']}{c['detail']}{C['0']}" if c["detail"] else ""))
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+ 
