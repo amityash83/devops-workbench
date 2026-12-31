@@ -13,6 +13,8 @@ under the first "## Active work" heading. Per row it looks at:
     merged into the default branch, pushed although the row says uncommitted / not pushed, or gone everywhere
   * the "(updated YYYY-MM-DD)" date in the heading: older than --stale-days (default 7)
   * with --checks: ticket keys whose ticket-checks verdict is closable / split / confirm
+  * size (the table is loaded into every session): cells longer than TRACKER_MAX_CELL characters (default 300:
+    move the detail to a dated log entry), and log entries older than --stale-days (run tracker-archive)
 Exit: 0 nothing found, 1 rows to update, 2 error.
 """
 import argparse
@@ -180,6 +182,18 @@ def main():
                 out.append(f"{k}: ticket-checks says {v['verdict']} ({v['why']})")
         findings += [{"item": item, "text": t} for t in out]
 
+    mx = int(cfg.get("TRACKER_MAX_CELL", "300"))
+    for item, cells in rows:
+        for name, cell in zip(("item", "state", "next step", "depends"), cells):
+            if len(cell) > mx:
+                findings.append({"item": item, "text": f"{name} cell is {len(cell)} characters (> {mx}): move the detail to a dated log entry"})
+    sys.path.insert(0, BIN)
+    import _tracker
+    lines_all = open(path, encoding="utf-8").read().splitlines()
+    old = [e for e in _tracker.log_entries(lines_all) if (dt.date.today() - e[0]).days > a.stale_days]
+    if old:
+        findings.append({"item": "(log)", "text": f"{len(old)} log entr{'y' if len(old) == 1 else 'ies'} older than {a.stale_days} days: run tracker-archive"})
+
     if a.json:
         print(json.dumps({"tracker": path, "rows": len(rows), "findings": findings, "notes": notes}, indent=1))
     else:
@@ -198,5 +212,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
- 
+    sys.exit(main()) 

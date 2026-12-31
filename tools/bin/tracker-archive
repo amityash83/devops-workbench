@@ -1,0 +1,77 @@
+#!/usr/bin/python3 -I
+"""tracker-archive: move dated log entries older than N days from the tracker to its archive file, verbatim.
+
+  tracker-archive                  # dry run: which entries would move, and the size before/after
+  tracker-archive --days 14        # keep the last 14 days (default 7)
+  tracker-archive --apply          # move them: append to the archive, remove from the tracker
+
+Tracker: TRACKER_FILE (default <IAC_REPO>/WORK_STATUS.md); archive: TRACKER_ARCHIVE_FILE (default
+<tracker>-archive.md). Entries = "## YYYY-MM-DD ..." sections after "## Log", each up to the next "## " heading.
+Nothing is rewritten or dropped: entries are appended to the archive in their original order, under a
+"## Moved from <tracker> on <date>" line; then the same lines are removed from the tracker.
+With --apply, both files are first copied to ~/.cache/workbench/tracker-archive/<name>.<date>.bak (outside the repo).
+
+Changes anything? Only with --apply (the two local files). Dry run by default.
+Exit: 0 done / nothing to move, 1 dry run with entries to move, 2 error.
+"""
+import argparse
+import datetime as dt
+import os
+import shutil
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+import _tracker as T  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--apply", action="store_true")
+    a = ap.parse_args()
+    p = T.path(cfg)
+    arc = T.archive_path(cfg, p)
+    if not os.path.isfile(p):
+        print(f"tracker-archive: {p} not found (TRACKER_FILE)", file=sys.stderr)
+        return 2
+    text = open(p, encoding="utf-8").read()
+    lines = text.splitlines()
+    cutoff = dt.date.today() - dt.timedelta(days=a.days)
+    move = [e for e in T.log_entries(lines) if e[0] < cutoff]
+    if not move:
+        print(f"tracker-archive: no log entries older than {a.days} days ({cutoff})")
+        return 0
+    drop = set()
+    for _, _, i, end in move:
+        drop |= set(range(i, end))
+    moved = [lines[i] for i in sorted(drop)]
+    kept = [ln for i, ln in enumerate(lines) if i not in drop]
+    before, after = len(text.encode()), len(("\n".join(kept) + "\n").encode())
+    print(f"tracker-archive: {len(move)} entr{'y' if len(move) == 1 else 'ies'} older than {a.days} days → "
+          f"{os.path.basename(arc)}  ({before // 1024} KB → {after // 1024} KB)")
+    for d, title, _, _ in move:
+        print(f"  {d}  {T.short(title, 90)}")
+    if not a.apply:
+        print("dry run; --apply moves them (both files backed up to ~/.cache/workbench/tracker-archive first)")
+        return 1
+    bdir = os.path.expanduser("~/.cache/workbench/tracker-archive")
+    os.makedirs(bdir, exist_ok=True)
+    baks = []
+    for f in (p, arc):
+        if os.path.isfile(f):
+            baks.append(os.path.join(bdir, f"{os.path.basename(f)}.{dt.date.today()}.bak"))
+            shutil.copy2(f, baks[-1])
+    with open(arc, "a", encoding="utf-8") as fh:
+        fh.write(f"\n\n## Moved from {os.path.basename(p)} on {dt.date.today()} (log entries before {cutoff})\n\n")
+        fh.write("\n".join(moved).rstrip("\n") + "\n")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(kept) + ("\n" if text.endswith("\n") else ""))
+    print(f"moved; backups: {', '.join(baks)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+ 

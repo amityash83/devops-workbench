@@ -1,0 +1,86 @@
+#!/usr/bin/python3 -I
+"""tracker-brief: short views of the work tracker, so a session or the morning brief doesn't read the whole file.
+
+  tracker-brief                    # active rows: item + next step (+ waiting for), each cut to --width
+  tracker-brief --followups        # also: open follow-ups in the log entries of the last --days (default 3)
+  tracker-brief --width 220        # cut cells at 220 characters (default 160)
+  tracker-brief --json             # full cells (not cut) + follow-ups, for scripts (brief-facts)
+
+Tracker: TRACKER_FILE (default <IAC_REPO>/WORK_STATUS.md): the first table under "## Active work" and the dated
+"## YYYY-MM-DD" entries after "## Log". Columns are found by header name: Item, Next step, Depends / waiting.
+Follow-ups: lines of recent log entries containing remaining / follow-up / not done / pending / leftover /
+tomorrow / next: / todo / open: (TRACKER_FOLLOWUP_WORDS overrides, a regex).
+Used by the SessionStart hook (compact table instead of the whole section). Read-only.
+Exit: 0 (2 when the tracker is missing).
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+import _tracker as T  # noqa: E402
+
+DEFAULT_WORDS = r"\b(remaining|follow-?ups?|not done|pending|leftovers?|tomorrow|next:|todo|open:)"
+
+
+def followups(lines, days):
+    words = re.compile(cfg.raw.get("TRACKER_FOLLOWUP_WORDS", DEFAULT_WORDS), re.I)
+    since = dt.date.today() - dt.timedelta(days=days)
+    out = []
+    for d, title, i, end in T.log_entries(lines):
+        if d < since:
+            continue
+        hits = [ln.strip(" -*") for ln in lines[i + 1:end] if words.search(ln)]
+        if hits or words.search(title):
+            out.append({"date": d.isoformat(), "title": title, "lines": hits})
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--followups", action="store_true")
+    ap.add_argument("--days", type=int, default=3)
+    ap.add_argument("--width", type=int, default=160)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    p = T.path(cfg)
+    if not os.path.isfile(p):
+        print(f"tracker-brief: {p} not found (TRACKER_FILE)", file=sys.stderr)
+        return 2
+    lines = open(p, encoding="utf-8").read().splitlines()
+    updated, header, rows = T.active(lines)
+    ci, cn, cw = 0, T.col(header, "next"), T.col(header, "depends", "waiting")
+    items = [{"item": r[ci], "next": r[cn] if cn is not None and cn < len(r) else "",
+              "waiting": r[cw] if cw is not None and cw < len(r) else ""} for r in rows]
+    fu = followups(lines, a.days) if (a.followups or a.json) else []
+    if a.json:
+        print(json.dumps({"tracker": p, "updated": updated.isoformat() if updated else None, "active": items,
+                          "followups": fu, "followup_days": a.days}, indent=1))
+        return 0
+    print(f"## Active work (updated {updated or '?'}) — compact view; full rows in {os.path.basename(p)}")
+    for it in items:
+        w = it["waiting"].strip()
+        tail = f" ⏳ {T.short(w, a.width // 2)}" if w and w.lower() not in ("none", "-", "—") else ""
+        print(f"- **{T.short(it['item'], 60)}** → {T.short(it['next'], a.width)}{tail}")
+    if a.followups:
+        print(f"\n## Follow-ups in the log (last {a.days} days)")
+        for f in fu:
+            print(f"- {f['date']} {T.short(f['title'], 80)}")
+            for ln in f["lines"][:4]:
+                print(f"    - {T.short(ln, a.width)}")
+        if not fu:
+            print("- none")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(1)
+ 

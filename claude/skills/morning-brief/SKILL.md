@@ -18,12 +18,15 @@ reader should get it in 60 seconds.
 - Priority order for "today": broken prod > broken preprod > **close in-progress tickets** > unblock others
   (send what they wait for) > new work. Don't suggest starting new tickets while in-progress ones are closable.
 
-## 1. AWS + git facts — one command
+## 1. All facts — one command
 
 ```bash
-daily-brief            # all envs, last 24h; --since 3d on Mondays (covers the weekend)
-daily-brief --json     # if you need to parse
+brief-facts            # health, freeze, branches, PRs, ticket verdicts, tracker lint, active work, follow-ups
+brief-facts --since 3d # Mondays (covers the weekend); --days 5 for older log follow-ups; --json to parse
 ```
+It runs daily-brief, ticket-checks, tracker-lint and tracker-brief in parallel (~1–2 min) and keeps only what
+needs attention. Use it instead of running those separately or reading the tracker file: open the tracker
+only to explain a specific row. `daily-brief` alone (below) when you need the full per-env detail.
 Read-only, ~10 s. Exit 0 clear / 1 look / 2 problems. Covers per env: ECS running vs desired, deployments
 failed or stuck, problem events (health-check kills), unhealthy targets on our load balancers, alarms in
 ALARM (our names only), certificates on our load balancers expiring within 45 days, RDS maintenance,
@@ -43,18 +46,23 @@ An account read error (expired SSO) → tell the user the `aws sso login` comman
 
 - `assignee = currentUser() AND statusCategory = "In Progress" ORDER BY updated DESC`
 - `assignee = currentUser() AND statusCategory = "To Do" AND (duedate <= 14d OR priority in (Highest, High))`
-- For each in-progress ticket: read the last comment; classify as **closable now** (check the remaining item
-  live, quickly), **waiting on <team/person>** (and since when), or **mine to do**.
+- Search with `fields: ["summary", "status", "issuetype", "updated"]` only (no `parent`; see jira-update →
+  "Keep Jira calls small").
+- Ticket verdicts (closable / confirm / split / open) are in brief-facts' Tickets section (ticket-checks).
+  Read a ticket's last comment only when it has no checks or the verdict needs explaining. Classify as
+  **closable now**, **closable after a confirmation / by splitting off prod**, **waiting on <team/person>**
+  (and since when), or **mine to do**.
 - Due dates within 7 days go to the top.
 - Connector reminders listed in context → Jira: give them once.
 
 ## 3. Tracker
 
-The tracker file (context → General; gitignored): read the last ~3 days' sections for open follow-ups
-("Remaining", "Follow-up", "Not done", "pending", "leftovers", "tomorrow"). Drop items already done per
-git/Jira/AWS. Don't edit the tracker during the brief.
+From brief-facts: "Tracker to update" (tracker-lint findings) → list as "tracker to update"; "Active work" and
+"Follow-ups in the log" give the open items. Read the tracker file itself only for a row you need to explain.
+Drop items already done per git/Jira/AWS.
+Don't edit the tracker during the brief.
 
-## 4. GitHub (from daily-brief's github section)
+## 4. GitHub (brief-facts' GitHub section)
 
 If it says "not checked", say "GitHub not checked (no token)" in one line.
 Otherwise use it: open PRs on the infra repo (review requested from the user, failing checks) and the open

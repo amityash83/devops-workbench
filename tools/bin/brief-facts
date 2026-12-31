@@ -1,0 +1,148 @@
+#!/usr/bin/python3 -I
+"""brief-facts: every fact the morning brief needs, from one call, already reduced (read-only).
+
+  brief-facts                      # compact markdown: health per env, freeze, PRs/branches to act on,
+                                   # ticket verdicts, tracker rows to update, active work, follow-ups
+  brief-facts --since 3d           # window for events and branches (Mondays: cover the weekend)
+  brief-facts --days 5             # follow-ups from the last 5 days of the tracker log (default 3)
+  brief-facts --json               # the same, reduced, as JSON
+
+Runs in parallel: daily-brief --json, ticket-checks --json, tracker-lint --json, tracker-brief --json.
+Keeps only what needs attention: AWS items at warn/bad level (+ account read errors), freeze lines, branches
+with conflicts or far behind, PRs failing / requesting your review / yours, drift and apply items, ticket
+verdicts (one line each), tracker-lint findings, active rows (item → next step ⏳ waiting, cut to --width) and
+log follow-ups. The skill then needs neither the whole tracker nor six separate calls.
+
+Changes anything? No (daily-brief and tracker-lint run `git fetch`).
+Exit: daily-brief's exit (0 clear, 1 look, 2 problems); 2 if daily-brief itself failed.
+"""
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+from _cfg import cfg  # noqa: E402,F401  (fails early with a clear message when the config is missing)
+import _tracker as T  # noqa: E402
+
+
+def run(name, *args, timeout=600):
+    try:
+        r = subprocess.run([sys.executable, "-I", os.path.join(BIN, name), *args], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+        return json.loads(r.stdout), None
+    except subprocess.TimeoutExpired:
+        return None, f"{name}: timed out"
+    except (OSError, ValueError) as e:
+        return None, f"{name}: {str(e)[:120]}"
+
+
+def reduce(db, tc, tl, tb, width):
+    out = {"generated": None, "health": [], "freeze": [], "git": [], "github": [], "tickets": [],
+           "tracker_lint": [], "active": [], "followups": [], "notes": []}
+    if db:
+        out["generated"] = db.get("generated")
+        for r in db.get("aws", []):
+            flagged = [f"[{i['area']}] {i['text']}" for i in r["items"] if i["level"] in ("warn", "bad")]
+            worst = "✗" if any(i["level"] == "bad" for i in r["items"]) else "!" if flagged or r["error"] else "✓"
+            out["health"].append({"env": r["env"], "mark": worst, "items": flagged,
+                                  "error": (r["error"] or "")[:200] or None})
+        g = db.get("git") or {}
+        out["freeze"] = g.get("freeze") or []
+        if g.get("error"):
+            out["notes"].append(f"git: {g['error'][:200]}")
+        quiet = 0
+        for i in g.get("items", []):
+            if i["level"] in ("warn", "bad") or i.get("mine"):
+                out["git"].append(T.short(i["text"], width))
+            else:
+                quiet += 1
+        if quiet:
+            out["git"].append(f"+{quiet} other active branch(es), nothing to act on")
+        h = db.get("github") or {}
+        if h.get("skipped"):
+            out["notes"].append(f"GitHub not checked: {h['skipped']}")
+        if h.get("error"):
+            out["notes"].append(f"GitHub: {h['error'][:200]}")
+        for i in h.get("items", []):
+            t = i["text"]
+            if i["level"] in ("warn", "bad") or i.get("mine") or i["area"] != "pr" or "FAILING" in t:
+                out["github"].append(f"[{i['area']}] {T.short(t, width)}")
+        if h.get("summary"):
+            out["github"].append("; ".join(f"{k} {v}" for k, v in h["summary"].items()))
+    for t in tc or []:
+        out["tickets"].append(f"{t['key']} {t['verdict']}: {T.short(t.get('why', ''), width)}")
+    for f in (tl or {}).get("findings", []):
+        out["tracker_lint"].append(f"{T.short(f['item'], 50)}: {f['text']}")
+    if tb:
+        for it in tb.get("active", []):
+            w = it["waiting"].strip()
+            out["active"].append(f"{T.short(it['item'], 50)} → {T.short(it['next'], width)}"
+                                 + (f" ⏳ {T.short(w, width // 2)}" if w and w.lower() not in ("none", "-", "—") else ""))
+        for f in tb.get("followups", []):
+            out["followups"].append({"date": f["date"], "title": T.short(f["title"], 80),
+                                     "lines": [T.short(x, width) for x in f["lines"][:4]]})
+    return out
+
+
+def text(o, days):
+    L = [f"# Brief facts — {o['generated'] or '?'}"]
+    L.append("\n## Health (✓ clean, ! look, ✗ problem)")
+    L.append(" · ".join(f"{h['env']} {h['mark']}" for h in o["health"]) or "AWS not checked")
+    for h in o["health"]:
+        if h["error"]:
+            L.append(f"- {h['env']}: cannot read account: {h['error']}")
+        L += [f"- {h['env']}: {x}" for x in h["items"]]
+    for f in o["freeze"]:
+        st = f.get("changed_stacks") or []
+        L.append(f"- ❄ {f['env']} apply freeze since {f.get('since')}: {len(st)} {f['env']} stack(s) changed since"
+                 + (f" ({', '.join(st[:8])})" if st else ""))
+    for title, key in (("Branches", "git"), ("GitHub", "github"), ("Tickets (ticket-checks)", "tickets"),
+                       ("Tracker to update (tracker-lint)", "tracker_lint"), ("Active work", "active")):
+        L.append(f"\n## {title}")
+        L += [f"- {x}" for x in o[key]] or ["- none"]
+    L.append(f"\n## Follow-ups in the log (last {days} days)")
+    for f in o["followups"]:
+        L.append(f"- {f['date']} {f['title']}")
+        L += [f"    - {x}" for x in f["lines"]]
+    if not o["followups"]:
+        L.append("- none")
+    if o["notes"]:
+        L.append("\n## Not checked")
+        L += [f"- {x}" for x in o["notes"]]
+    return "\n".join(L)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--since", default="24h")
+    ap.add_argument("--days", type=int, default=3)
+    ap.add_argument("--width", type=int, default=150)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        f_db = ex.submit(run, "daily-brief", "--json", "--since", a.since)
+        f_tc = ex.submit(run, "ticket-checks", "--json")
+        f_tl = ex.submit(run, "tracker-lint", "--json")
+        f_tb = ex.submit(run, "tracker-brief", "--json", "--days", str(a.days))
+        (db, e1), (tc, e2), (tl, e3), (tb, e4) = f_db.result(), f_tc.result(), f_tl.result(), f_tb.result()
+    o = reduce(db, tc, tl, tb, a.width)
+    o["notes"] += [e for e in (e1, e2, e3, e4) if e]
+    rc = db.get("exit", 1) if db else 2
+    if a.json:
+        print(json.dumps({**o, "exit": rc}, indent=1, ensure_ascii=False))
+    else:
+        print(text(o, a.days))
+    return rc
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(1)
+ 
