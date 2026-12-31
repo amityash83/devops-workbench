@@ -6,6 +6,8 @@
 ## General
 - Product in scope: <product name>. Skip other workloads that share the AWS accounts.
 - AWS: profile pattern and region as in config.env. Expired SSO → `aws sso login --profile <profile>`.
+- Lower environments (Claude may run scripts that show log, traffic or data content): <dev, staging>. Higher
+  (masked health checks and describe/list calls only; the user runs content scripts): <preprod, prod>.
 - Time zone for anything shown to the user: <e.g. Europe/London>.
 - Infra repo: `~/code/<infra-repo>` (GitHub `<org>/<infra-repo>`). Other repos: <…>.
 - Tracker: `WORK_STATUS.md` in the infra repo root (gitignored).
@@ -41,3 +43,4 @@
 - Epics: <name> `<KEY-n>`, …
 - Transition ids: In Progress `<id>`, In Review `<id>`, Blocked `<id>`, Done `<id>`, To Do `<id>`.
 - Other quirks: <…>.
+ 

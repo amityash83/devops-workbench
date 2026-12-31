@@ -8,7 +8,7 @@ The files here are the real copies. Claude Code finds them through symlinks in `
 | Folder | Linked as | What it is |
 |---|---|---|
 | `skills/<name>/SKILL.md` | `~/.claude/skills/<name>` | Instructions Claude loads when a request matches the `description` |
-| `agents/<name>.md` | `~/.claude/agents/<name>.md` | Subagents (none yet) |
+| `agents/<name>.md` | `~/.claude/agents/<name>.md` | Subagents (see below) |
 | `commands/<name>.md` | `~/.claude/commands/<name>.md` | `/name` slash commands (none yet) |
 
 The folder is `claude/`, not `.claude/`. A `.claude/` folder would also load them as project skills inside this
@@ -27,6 +27,19 @@ The skills are generic. Every org-specific fact (hosts, Jira site and IDs, repo 
 | `status-report` | What I did / what's pending / what's next, for stand-up or a weekly report | No |
 | `jira-update` | Draft Jira comments, tasks, transitions | **Yes**, posts to Jira after I approve the draft |
 | `cert-renewal` | Check, renew or import ACM certificates | No (read-only checks; gives me the import commands to run) |
+
+## Agents
+
+Subagents run in their own context on a cheaper model (`model: sonnet`) and return only a short answer, so long
+plan and log output stays out of the main session. Read-only by instruction; the user-level deny rules and the
+Bash guard hook apply to them too. They read `context.md` (General: product scope, lower vs higher envs).
+
+| Agent | Use it for | Answer |
+|---|---|---|
+| `plan-reviewer` | "plan these stacks", "what would this change in preprod", before a change window | ≤15 lines: verdict SAFE / REVIEW / BLOCK, per stack +/~/-, destroys and replaces named, SG/IAM/network watch list, apply order |
+| `aws-investigator` | unhealthy/restarting service, failed deploy, job not running, "is X live in env Y" | ≤12 lines: cause, evidence, next step, confidence |
+
+Windows without symlinks: copy `agents/*.md` to `~/.claude/agents/` after editing (as for the skills).
 
 ## New machine setup
 
