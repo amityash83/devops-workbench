@@ -331,62 +331,10 @@ def git_part(repo, branch_days):
     return out
 
 
-def changed_stacks(repo, since, live):
-    """Stacks under `live` (dirs with an s3 backend on origin/main) changed since commit `since`: a file in the
-    stack, or a module it calls by local path (directly or through other modules)."""
-    changed = [f for f in git(repo, "diff", "--name-only", f"{since}..origin/main", check=False).stdout.splitlines() if f]
-    if not changed:
-        return []
-    grep = lambda *a: git(repo, "grep", "-n", "-E", *a, "origin/main", "--", "*.tf", check=False).stdout.splitlines()
-    calls = {}  # dir -> local module dirs it calls
-    for l in grep(r'^\s*source\s*=\s*"\.\.?/'):
-        m = re.match(r'origin/main:(.+?):\d+:\s*source\s*=\s*"([^"]+)"', l)
-        if m:
-            d = os.path.dirname(m[1])
-            calls.setdefault(d, set()).add(os.path.normpath(os.path.join(d, m[2])).replace(os.sep, "/"))
-    roots = {os.path.dirname(re.match(r"origin/main:(.+?):\d+:", l)[1]) for l in grep(r'backend\s+"s3"')}
-    roots = {r for r in roots if r.startswith(live + "/")}
-    memo = {}
-
-    def hit(d, seen=()):
-        if d not in memo:
-            memo[d] = any(f.startswith(d + "/") for f in changed) or \
-                any(t not in seen and hit(t, seen + (d,)) for t in calls.get(d, ()))
-        return memo[d]
-    return sorted(r[len(live) + 1:] for r in roots if hit(r))
+from _iac import freeze_part  # noqa: E402  (shared with change-window)
 
 
-def freeze_part(repo):
-    """Rules in the apply skip file that block a whole env -> [{env, rule, reason, since, changed_stacks}]."""
-    path = cfg.get("APPLY_SKIP_FILE", ".github/terraform-apply-skip.conf")
-    r = git(repo, "show", f"origin/main:{path}", check=False)
-    if r.returncode:
-        return []
-    out = []
-    for raw in r.stdout.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        rule, _, reason = line.partition(" ")
-        try:
-            rx = re.compile(rule)
-        except re.error:
-            continue
-        for env in ENVS:
-            live = cfg.raw.get(f"LIVE_DIR_{env}")
-            # a whole-env rule matches a made-up stack path under the env (no stack-specific word in it)
-            if not live or not rx.search(f"{live.strip('/')}/zz-any/zz-stack"):
-                continue
-            add = git(repo, "log", "-1", "--format=%H%x09%cs", f"-S{raw.rstrip()}", "origin/main", "--", path,
-                      check=False).stdout.strip()
-            sha, _, since = add.partition("\t")
-            stacks = changed_stacks(repo, sha, live.strip("/")) if sha else []
-            out.append({"env": env, "rule": rule, "reason": reason.strip(), "since": since or None,
-                        "changed_stacks": sorted(stacks)})
-    return out
-
-
-# ---------------------------------------------------------------- GitHub
+ # ---------------------------------------------------------------- GitHub
 def gh_token():
     from _gh import token  # env, GITHUB_TOKEN_FILE, then `gh auth token`
     return token()
@@ -617,5 +565,4 @@ if __name__ == "__main__":
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         sys.exit(1)
     except KeyboardInterrupt:
-        sys.exit(130)
- 
+        sys.exit(130) 

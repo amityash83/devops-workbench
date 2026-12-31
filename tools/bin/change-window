@@ -1,0 +1,277 @@
+#!/usr/bin/python3 -I
+"""change-window: everything waiting for one environment's change window, in apply order, as a checklist.
+
+  change-window                  # the last env in ENVS (usually prod)
+  change-window <env>
+  change-window prod --plan      # also a read-only plan of every stack (tf-plan-many; slow) + destroy/replace flags
+  change-window prod --md FILE   # also write the checklist to FILE (markdown)
+  change-window prod --json
+
+Collects (read-only; `git fetch origin` first):
+  freeze      a whole-env rule in the apply skip file (APPLY_SKIP_FILE): since when, and the env's stacks changed
+              on main since (module changes included)
+  PRs         open PRs of IAC_REPO's GitHub repo that touch the env's stacks (files under its LIVE_DIR, or a
+              module those stacks call by local path), with draft / checks state
+  drift       stacks of that env listed in the open drift issue (title starting with DRIFT_ISSUE_TITLE)
+  tracker     active rows whose next step / waiting cell mentions the change window or the freeze, or (while the
+              env is frozen) names the env (TRACKER_FILE; words: CHANGE_WINDOW_WORDS, a regex)
+  health      daily-brief for the env: services, alarms, ECS host AMI / launch template (hosts to roll)
+Then: apply order of all those stacks (STACK_ORDER_CMD, e.g. the repo's stack_graph.sh order), who applies each
+(CI, or not CI per the apply skip file's other rules), and the after-checks.
+
+Changes anything? No. It plans with --plan (no state lock, plans not saved) and writes --md FILE only.
+Exit: 0 nothing waiting, 1 items waiting (the normal case), 2 error / a plan failed or would destroy or replace.
+"""
+import argparse
+import concurrent.futures as cf
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+from _cfg import cfg  # noqa: E402
+import _gh  # noqa: E402
+import _iac  # noqa: E402
+import _tracker as T  # noqa: E402
+
+DEFAULT_WORDS = r"change\s+window|\bfreeze\b|after the freeze"
+
+
+def run_json(name, *args, timeout=600):
+    try:
+        r = subprocess.run([sys.executable, "-I", os.path.join(BIN, name), *args], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout)
+        return json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def pr_part(repo, slug, live, graph):
+    gh, note = _gh.client("change-window")
+    if not slug:
+        return [], "no GitHub origin"
+    pulls, st = gh.pages(f"repos/{slug}/pulls?state=open", limit=3)
+    if pulls is None:
+        return [], f"open PRs: {gh.last_error}"
+    out = []
+    with cf.ThreadPoolExecutor(max_workers=6) as ex:
+        files = dict(zip([p["number"] for p in pulls],
+                         ex.map(lambda p: gh.pages(f"repos/{slug}/pulls/{p['number']}/files", limit=3)[0] or [], pulls)))
+    for p in pulls:
+        names = [f["filename"] for f in files[p["number"]]]
+        stacks = _iac.stacks_from_files(repo, names, live, graph)
+        if stacks:
+            direct = any(n.startswith(live + "/") for n in names)
+            out.append({"number": p["number"], "title": p["title"], "author": p["user"]["login"], "draft": p["draft"],
+                        "url": p["html_url"], "stacks": stacks, "direct": direct})
+    return out, note
+
+
+def drift_part(slug, env):
+    gh, _ = _gh.client("change-window")
+    title = cfg.get("DRIFT_ISSUE_TITLE", "Terraform drift").lower()
+    issues, _ = gh.pages(f"repos/{slug}/issues?state=open", limit=2) if slug else (None, 0)
+    live = (cfg.raw.get(f"LIVE_DIR_{env}") or "").strip("/")
+    out = []
+    for i in issues or []:
+        if "pull_request" in i or not i["title"].lower().startswith(title):
+            continue
+        for row in (i.get("body") or "").splitlines():
+            m = re.match(r"^\|\s*`([^`]+)`\s*\|\s*([^|]+)\|\s*([^|]*)\|", row)
+            if not m:
+                continue
+            p = m[1].strip("/")
+            k = live.find(p.split("/")[0] + "/")
+            if k >= 0 and (p + "/").startswith(live[k:] + "/"):
+                out.append({"stack": p[len(live) - k + 1:], "result": m[2].strip(), "summary": m[3].strip(),
+                            "issue": i["number"]})
+    return out
+
+
+def tracker_part(env, frozen):
+    p = T.path(cfg)
+    if not os.path.isfile(p):
+        return []
+    words = re.compile(cfg.raw.get("CHANGE_WINDOW_WORDS", DEFAULT_WORDS), re.I)
+    envw = re.compile(rf"\b{re.escape(env)}\b", re.I)
+    _, header, rows = T.active(open(p, encoding="utf-8").read().splitlines())
+    cn, cw = T.col(header, "next"), T.col(header, "depends", "waiting")
+    out = []
+    for r in rows:
+        nxt = r[cn] if cn is not None and cn < len(r) else ""
+        wait = r[cw] if cw is not None and cw < len(r) else ""
+        if words.search(nxt + " " + wait) or (frozen and envw.search(nxt)):
+            out.append({"item": r[0], "next": nxt, "waiting": wait})
+    return out
+
+
+def order(repo, stacks):
+    cmd = cfg.raw.get("STACK_ORDER_CMD")
+    if not cmd or not stacks:
+        return stacks, None
+    try:
+        r = subprocess.run(["bash", "-c", f'{cmd} "$@"', "order", *stacks], cwd=repo, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return stacks, f"order: {e}"
+    got = [l.split("\t")[-1].strip() for l in r.stdout.splitlines() if l.strip()]
+    got = [g for g in got if g in stacks]
+    return (got + [s for s in stacks if s not in got]), (None if r.returncode == 0 else f"order: {r.stderr.strip()[:200]}")
+
+
+def plan_part(paths):
+    try:
+        r = subprocess.run([sys.executable, "-I", os.path.join(BIN, "tf-plan-many"), *paths, "--show"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=3600)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return [f"tf-plan-many: {e}"], 2
+    lines = [l.rstrip() for l in r.stdout.splitlines() if l.strip()]
+    risky = any(re.search(r"destroy|replace|must be replaced|-/\+|\bFAIL", l, re.I) and not re.search(r"\b0 to destroy\b", l)
+                for l in lines)
+    return lines, (2 if r.returncode == 2 or risky else 0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("env", nargs="?", default=cfg.envs[-1])
+    ap.add_argument("--plan", action="store_true")
+    ap.add_argument("--md", metavar="FILE")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    env = cfg.check_env(a.env)
+    repo = os.path.realpath(os.path.expanduser(cfg.repo))
+    live = cfg.per_env("LIVE_DIR", env).strip("/")
+    subprocess.run(["git", "-C", repo, "fetch", "-q", "origin"], capture_output=True)
+    slug = _gh.owner_repo(repo)
+    graph = _iac._graph(repo)
+    rules = _iac.skip_rules(repo)
+    notes = []
+
+    with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        f_freeze = ex.submit(_iac.freeze_part, repo)
+        f_prs = ex.submit(pr_part, repo, slug, live, graph)
+        f_drift = ex.submit(drift_part, slug, env)
+        f_health = ex.submit(run_json, "daily-brief", "--envs", env, "--no-git", "--no-github", "--json")
+        freeze = [f for f in f_freeze.result() if f["env"] == env]
+        prs, prnote = f_prs.result()
+        drift = f_drift.result()
+        health = f_health.result()
+    if prnote:
+        notes.append(prnote)
+    trk = tracker_part(env, bool(freeze))
+
+    # stacks and order
+    src = {}
+    for f in freeze:
+        for s in f["changed_stacks"]:
+            src.setdefault(s, []).append("changed on main since the freeze")
+    for p in prs:
+        for s in p["stacks"]:
+            src.setdefault(s, []).append(f"PR #{p['number']}")
+    for d in drift:
+        src.setdefault(d["stack"], []).append(f"drift ({d['summary'] or d['result']})")
+    paths = [f"{live}/{s}" for s in sorted(src)]
+    ordered, onote = order(repo, paths)
+    if onote:
+        notes.append(onote)
+    steps = []
+    for pth in ordered:
+        s = pth[len(live) + 1:]
+        who, why = _iac.who_applies(repo, pth, rules)
+        steps.append({"stack": s, "why": src[s], "who": who, "rule": why})
+
+    hitems = []
+    if health:
+        for r in health.get("aws", []):
+            hitems += [{"level": i["level"], "area": i["area"], "text": i["text"]} for i in r["items"] if i["level"] in ("warn", "bad")]
+            if r.get("error"):
+                hitems.append({"level": "bad", "area": "aws", "text": r["error"][:200]})
+    else:
+        notes.append("daily-brief failed: health not checked")
+
+    plan_lines, plan_rc = ([], 0)
+    if a.plan and paths:
+        plan_lines, plan_rc = plan_part([os.path.join(repo, p) for p in ordered])
+
+    res = {"env": env, "generated": dt.datetime.now(cfg.tz).isoformat(timespec="minutes"), "freeze": freeze,
+           "prs": prs, "drift": drift, "tracker": trk, "health": hitems, "apply_order": steps,
+           "plan": plan_lines, "notes": notes}
+    waiting = bool(steps or trk or prs or [h for h in hitems if h["area"] == "ami"])
+    rc = 2 if plan_rc == 2 else 1 if waiting else 0
+
+    md = checklist(res, live)
+    if a.md:
+        with open(os.path.expanduser(a.md), "w", encoding="utf-8") as fh:
+            fh.write(md + "\n")
+    if a.json:
+        print(json.dumps({**res, "exit": rc}, indent=1, ensure_ascii=False))
+    else:
+        print(md)
+        if a.md:
+            print(f"\n(written to {a.md})")
+    return rc
+
+
+def checklist(r, live):
+    env = r["env"]
+    L = [f"# Change window: {env} — prepared {r['generated']}", ""]
+    for f in r["freeze"]:
+        L.append(f"**Freeze:** CI doesn't apply {env} since {f['since']} (skip rule `{f['rule']}`). "
+                 f"{len(f['changed_stacks'])} {env} stack(s) changed on main since.")
+    if not r["freeze"]:
+        L.append(f"**Freeze:** none for {env} in the apply skip file.")
+    L += ["", "## Before"]
+    bad = [h for h in r["health"] if h["area"] != "ami"]
+    L.append(f"- [ ] {env} healthy before starting: " + ("✓ nothing flagged now" if not bad else "; ".join(f"{h['area']}: {T.short(h['text'], 90)}" for h in bad)))
+    if r["freeze"]:
+        L.append(f"- [ ] PR removing the `{r['freeze'][0]['rule']}` line from the apply skip file (merged = CI applies {env} again)")
+    def prline(p):
+        return (f"PR #{p['number']} {T.short(p['title'], 80)} ({p['author']}{', draft' if p['draft'] else ''}) → "
+                f"{len(p['stacks'])} {env} stack(s): {', '.join(p['stacks'][:4])}{' …' if len(p['stacks']) > 4 else ''}")
+    for p in [p for p in r["prs"] if p["direct"]]:
+        L.append(f"- [ ] {prline(p)}  {p['url']}")
+    via = [p for p in r["prs"] if not p["direct"]]
+    if via:
+        L.append(f"- [ ] Shared-module PRs: no {env} files, but merging them changes these {env} stacks at their next apply "
+                 f"(merge before the window and include, or hold until after):")
+        L += [f"    - {prline(p)}" for p in via]
+    L.append("- [ ] Approvers for the apply environment available; rollback owner named")
+    L += ["", "## Apply, in this order"]
+    if not r["apply_order"]:
+        L.append("- nothing to apply from the repo")
+    for n, s in enumerate(r["apply_order"], 1):
+        how = "CI (Terraform Apply, approve the plan)" if s["who"] == "CI" else f"not CI: {s['rule']}"
+        L.append(f"{n}. [ ] `{s['stack']}` — {', '.join(s['why'])} — {how}")
+    if r["plan"]:
+        L += ["", "## Plan (read-only, now)"] + [f"    {l}" for l in r["plan"][:60]]
+    ami = [h for h in r["health"] if h["area"] == "ami"]
+    L += ["", "## After"]
+    for h in ami:
+        txt = re.sub(r"\s*—\s*roll-ecs-hosts \S+\s*$", "", h["text"])
+        L.append(f"- [ ] ECS hosts: {txt} — `roll-ecs-hosts {env}` (dry run), then with `--apply` when approved")
+    L.append(f"- [ ] `daily-brief --envs {env} --no-git` clean; `svc-health {env} <service>` for each service touched")
+    L.append(f"- [ ] Drift issue: the {env} rows gone after the next nightly run")
+    L += ["", "## Rollback"]
+    L.append("- Revert the PR and apply the reverted stack (same order backwards). Data stores (RDS, S3): check the latest "
+             "snapshot / versioning before applying a change to them; a replace is not undone by a revert.")
+    if ami:
+        L.append("- ECS hosts: roll back the launch template change (revert + apply) and roll the hosts again.")
+    if r["tracker"]:
+        L += ["", "## Tracker rows waiting for this window"]
+        L += [f"- **{T.short(t['item'], 50)}** → {T.short(t['next'], 140)}" for t in r["tracker"]]
+    if r["notes"]:
+        L += ["", "## Not checked"] + [f"- {n}" for n in r["notes"]]
+    return "\n".join(L)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(1)
+ 
