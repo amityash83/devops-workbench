@@ -1,0 +1,284 @@
+#!/usr/bin/python3 -I
+"""deploy-readiness: can this ECS service be deployed to this env? One answer from repo + AWS (read-only).
+
+  deploy-readiness <env> <service>                 # repo + AWS checks
+  deploy-readiness <env> <service> --repo <app>    # also: latest build of the app repo for that env
+                                                   # (promotion-status; local clone or folder name under REPOS_DIR)
+  deploy-readiness <env> <service> --json
+
+Checks (stack = <LIVE_DIR_env>/<ECS_SERVICES_DIR>/<service>, ECS_SERVICES_DIR default "ecs-services"):
+  name          service name length <= SERVICE_NAME_MAX (default 28: the target group name adds "-tg", limit 32)
+  stack         the stack folder exists in that env
+  priority      listener_rules priorities: listed for this service in <ECS_SERVICES_DIR>/priorities.md, not
+                listed for another service there, and on our load balancers (NAME_FILTER) not used by a rule
+                that forwards to another target group
+  placement     every `attribute:<name> == <value>` / `attribute:<name> in [..]` placement constraint matches
+                an attribute that the env's ECS hosts really have (catches a value copied from another env)
+  secrets       <env>/<service> and every other "<env>/..." secret named in the stack (comments ignored)
+                exist with a current version; the service secret's value is parsed as JSON without printing
+                anything (only "valid JSON, N keys"), except in SECRET_VALUE_SKIP_ENVS (default: the last env)
+  observability the service in the env's observability services map (OBSERVABILITY_GLOB under LIVE_DIR,
+                default "observability/*/terraform.tfvars"): present and not commented out, same desired_count
+  ecs           the ECS service: exists? running vs desired (not deployed yet is fine before a first deploy)
+  image         with --repo: the build of that env (promotion-status): running tag, or latest build if idle
+
+Changes anything? No. Reads the repo working tree and AWS (describe/list, one secret value parsed, not shown).
+Exit: 0 ready, 1 warnings (look before deploying), 2 blockers (the deploy would fail or route wrongly).
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError, ProfileNotFound
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+
+C = {"ok": "\033[32m", "warn": "\033[33m", "bad": "\033[31m", "dim": "\033[2m", "b": "\033[1m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+results = []  # (level ok|info|warn|bad, check, text)
+
+
+def add(level, check, text):
+    results.append({"level": level, "check": check, "text": text})
+
+
+def strip_comments(text):
+    return "\n".join(re.sub(r"\s+#.*$|^\s*#.*$", "", l) for l in text.splitlines())
+
+
+def read(path):
+    try:
+        return open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+
+
+# ---------------------------------------------------------------- repo checks
+def repo_checks(env, svc, stack, sdir):
+    if not os.path.isdir(stack):
+        add("bad", "stack", f"{os.path.relpath(stack, cfg.repo).replace(os.sep, '/')} not found: create the stack first")
+        return {}
+    add("ok", "stack", os.path.relpath(stack, cfg.repo).replace(os.sep, "/"))
+    tf = strip_comments(read(os.path.join(stack, "terraform.tfvars")))
+    alltf = tf + "\n" + "\n".join(strip_comments(read(p)) for p in glob.glob(os.path.join(stack, "*.tf")))
+    facts = {
+        "priorities": [int(x) for x in re.findall(r"\bpriority\s*=\s*(\d+)", tf)],
+        "placement": re.findall(r'attribute:([\w.-]+)\s*(==|in)\s*\[?([^"\]]+)\]?', tf),
+        "desired": int(m[1]) if (m := re.search(r"^\s*desired_count\s*=\s*(\d+)", tf, re.M)) else None,
+        "secrets": sorted(set(re.findall(rf'"({re.escape(env)}/[\w.@+=-]+)"', alltf))),
+    }
+    # priorities.md
+    pm = os.path.join(sdir, "priorities.md")
+    rows = []
+    for l in read(pm).splitlines():
+        cells = [c.strip() for c in l.strip().strip("|").split("|")]
+        if len(cells) >= 2 and cells[-1].isdigit():
+            rows.append((cells[0], int(cells[-1])))
+    for p in facts["priorities"]:
+        mine = [s for s, n in rows if n == p and s == svc]
+        other = [s for s, n in rows if n == p and s != svc]
+        if other:
+            add("bad", "priority", f"{p}: priorities.md lists it for {', '.join(other)}")
+        elif not mine:
+            add("warn", "priority", f"{p}: not listed for {svc} in priorities.md (add the row)" if rows else
+                f"{p}: no priorities.md table in {os.path.relpath(sdir, cfg.repo)}")
+        else:
+            add("ok", "priority", f"{p} listed for {svc} in priorities.md")
+    if not facts["priorities"]:
+        add("info", "priority", "no listener rule in terraform.tfvars (worker / scheduled task?)")
+    # observability
+    og = cfg.get("OBSERVABILITY_GLOB", "observability/*/terraform.tfvars")
+    hits = []
+    for p in glob.glob(os.path.join(cfg.live_dir(env), og)):
+        for n, l in enumerate(read(p).splitlines(), 1):
+            if re.search(rf'["\s]{re.escape(svc)}"\s*=', l):
+                hits.append((p, n, l))
+    if not hits:
+        add("warn", "observability", f"{svc} not in the services map ({og}): the PR checks fail without it")
+    for p, n, l in hits[:1]:
+        where = f"{os.path.relpath(p, cfg.repo).replace(os.sep, '/')}:{n}"
+        dc = re.search(r"desired_count\s*=\s*(\d+)", l)
+        if l.lstrip().startswith("#"):
+            add("info", "observability", f"commented out ({where}): uncomment after the first deploy")
+        elif dc and facts["desired"] is not None and int(dc[1]) != facts["desired"]:
+            add("warn", "observability", f"desired_count {dc[1]} there vs {facts['desired']} in the stack ({where})")
+        else:
+            add("ok", "observability", f"entry active ({where})")
+    return facts
+
+
+# ---------------------------------------------------------------- AWS checks
+def aws_checks(env, svc, facts, secret_values):
+    sess = boto3.Session(profile_name=cfg.profile(env), region_name=cfg.region)
+    bc = Config(retries={"max_attempts": 6, "mode": "adaptive"})
+    ecs, sm, elb = (sess.client(x, config=bc) for x in ("ecs", "secretsmanager", "elbv2"))
+    cluster = cfg.cluster(env)
+
+    # secrets
+    main = f"{env}/{svc}"
+    for name in sorted(set(facts.get("secrets", [])) | {main}):
+        try:
+            d = sm.describe_secret(SecretId=name)
+        except ClientError as e:
+            code = e.response["Error"]["Code"]
+            add("bad" if name == main else "warn", "secrets",
+                f"{name}: {'missing' if code == 'ResourceNotFoundException' else code}"
+                + (" (set it out-of-band; the stack won't plan without it)" if name == main else ""))
+            continue
+        cur = any("AWSCURRENT" in v for v in (d.get("VersionIdsToStages") or {}).values())
+        if not cur:
+            add("bad", "secrets", f"{name}: exists but has no value yet")
+            continue
+        if name == main and secret_values:
+            try:
+                v = sm.get_secret_value(SecretId=name)["SecretString"]
+                j = json.loads(v)
+                ok = isinstance(j, dict)
+                add("ok" if ok else "bad", "secrets", f"{name}: valid JSON, {len(j)} key(s)" if ok else f"{name}: JSON but not an object")
+            except (ValueError, KeyError):
+                add("bad", "secrets", f"{name}: value is not valid JSON")
+            except ClientError as e:
+                add("warn", "secrets", f"{name}: value not readable ({e.response['Error']['Code']})")
+            del v  # never kept or shown
+        else:
+            add("ok", "secrets", f"{name}: exists" + ("" if name != main else " (value not read in this env)"))
+
+    # placement vs host attributes
+    for attr, op, val in facts.get("placement", []):
+        if attr == "ecs.instance-type" or attr.startswith("ecs."):
+            vals = set()
+            tok = None
+            while True:
+                kw = {"cluster": cluster, "attributeName": attr, "targetType": "container-instance"}
+                if tok:
+                    kw["nextToken"] = tok
+                r = ecs.list_attributes(**kw)
+                vals |= {a.get("value") for a in r["attributes"]}
+                tok = r.get("nextToken")
+                if not tok:
+                    break
+        else:
+            r = ecs.list_attributes(cluster=cluster, attributeName=attr, targetType="container-instance")
+            vals = {a.get("value") for a in r["attributes"]}
+        want = [v.strip() for v in val.split(",")] if op == "in" else [val.strip()]
+        have = [w for w in want if w in vals]
+        if have:
+            add("ok", "placement", f"{attr} {op} {', '.join(want)}: hosts have it")
+        else:
+            add("bad", "placement", f"{attr} {op} {', '.join(want)}: no host in {cluster} has it "
+                f"(hosts: {', '.join(sorted(v for v in vals if v)) or 'none'}) → tasks won't place")
+
+    # listener priorities on our load balancers
+    if facts.get("priorities"):
+        tg_name = f"{svc}-tg"  # own rules also forward to <svc>-<x>-tg (e.g. a public target group)
+        lbs = [lb for page in elb.get_paginator("describe_load_balancers").paginate() for lb in page["LoadBalancers"]
+               if cfg.name_filter in lb["LoadBalancerName"].lower()]
+        tg_names = {}
+        for lb in lbs:
+            for ls in elb.describe_listeners(LoadBalancerArn=lb["LoadBalancerArn"])["Listeners"]:
+                for rule in elb.describe_rules(ListenerArn=ls["ListenerArn"])["Rules"]:
+                    if not rule["Priority"].isdigit() or int(rule["Priority"]) not in facts["priorities"]:
+                        continue
+                    arns = [a.get("TargetGroupArn") for a in rule["Actions"] if a.get("TargetGroupArn")]
+                    arns += [t["TargetGroupArn"] for a in rule["Actions"] for t in (a.get("ForwardConfig") or {}).get("TargetGroups", [])]
+                    names = {tg_names.setdefault(a, a.split(":targetgroup/")[-1].split("/")[0]) for a in arns}
+                    where = f"{lb['LoadBalancerName']}:{ls['Port']}"
+                    if names and all(n == tg_name or (n.startswith(f"{svc}-") and n.endswith("-tg")) for n in names):
+                        add("ok", "priority", f"{rule['Priority']} on {where}: already this service's rule")
+                    else:
+                        add("warn", "priority", f"{rule['Priority']} on {where} is used by "
+                            f"{', '.join(sorted(names)) or 'a non-forward rule'} (fine only if the service uses another ALB)")
+
+    # ECS service
+    sv = ecs.describe_services(cluster=cluster, services=[svc])["services"]
+    sv = [s for s in sv if s["status"] == "ACTIVE"]
+    if not sv:
+        add("info", "ecs", f"no ECS service {svc} in {cluster} yet (first deploy creates it)")
+    else:
+        s = sv[0]
+        lvl = "ok" if s["runningCount"] >= s["desiredCount"] else "warn"
+        for r in results:  # deployed already: a commented-out observability entry is now due
+            if r["check"] == "observability" and r["text"].startswith("commented out"):
+                r["level"], r["text"] = "warn", r["text"].replace("uncomment after the first deploy",
+                                                                  "the service runs already: uncomment it now")
+        add(lvl, "ecs", f"running {s['runningCount']}/{s['desiredCount']}, {s['taskDefinition'].rsplit('/', 1)[-1]}"
+            + (f"; stack desired_count {facts['desired']}" if facts.get("desired") not in (None, s["desiredCount"]) else ""))
+
+
+def image_check(env, repo):
+    try:
+        r = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "promotion-status"),
+                            repo, "--env", env, "--json", "--no-fetch"], capture_output=True, text=True, timeout=300)
+        d = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        add("warn", "image", f"promotion-status {repo}: {e}")
+        return
+    run = (d.get("running") or {}).get(env) or []
+    idle = (d.get("latest_build_where_idle") or {}).get(env)
+    for t in run:
+        b = t.get("build") or {}
+        add("ok" if b.get("behind_branch") == 0 else "info", "image",
+            f"{t['name']} runs tag {t['tag']}" + (f" = build #{b['run']} ({b.get('branch')} {b.get('commit')})" if b else ""))
+    if not run:
+        if idle:
+            add("ok" if idle["conclusion"] == "success" else "warn", "image",
+                f"latest {env} build #{idle['run']} {idle['conclusion']} (nothing runs it yet) · {idle['url']}")
+        else:
+            add("warn", "image", f"no build for {env} found in {d.get('repo')} (build workflow for that env?)")
+    for p in d.get("problems", []):
+        add("info", "image", p[:150])
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("env")
+    ap.add_argument("service")
+    ap.add_argument("--repo", help="app repo (clone or folder name under REPOS_DIR): also check its build for the env")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    env, svc = cfg.check_env(a.env), a.service
+
+    mx = int(cfg.get("SERVICE_NAME_MAX", "28"))
+    add("ok" if len(svc) <= mx else "bad", "name", f"{len(svc)} characters (max {mx})")
+    sdir = os.path.join(cfg.live_dir(env), cfg.get("ECS_SERVICES_DIR", "ecs-services"))
+    facts = repo_checks(env, svc, os.path.join(sdir, svc), sdir)
+    skip = cfg.get("SECRET_VALUE_SKIP_ENVS", cfg.envs[-1]).split()
+    try:
+        aws_checks(env, svc, facts, env not in skip)
+    except (BotoCoreError, ClientError, ProfileNotFound) as e:
+        add("bad", "aws", f"AWS: {str(e)[:200]}")
+    if a.repo:
+        image_check(env, a.repo)
+
+    worst = max(({"ok": 0, "info": 0, "warn": 1, "bad": 2}[r["level"]] for r in results), default=0)
+    if a.json:
+        print(json.dumps({"env": env, "service": svc, "exit": worst, "checks": results}, indent=2))
+        return worst
+    mark = {"ok": C["ok"] + "✓", "info": C["dim"] + "·", "warn": C["warn"] + "!", "bad": C["bad"] + "✗"}
+    print(f"{C['b']}deploy-readiness {env} {svc}{C['0']}")
+    for r in results:
+        print(f"  {mark[r['level']]} {r['check']:<13}{C['0']} {r['text']}")
+    verdict = {0: f"{C['ok']}ready", 1: f"{C['warn']}look at the ! lines first", 2: f"{C['bad']}not ready: fix the ✗ lines"}[worst]
+    print(f"{C['b']}Verdict:{C['0']} {verdict}{C['0']}")
+    return worst
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+ 

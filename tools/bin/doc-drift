@@ -1,0 +1,282 @@
+#!/usr/bin/python3 -I
+"""doc-drift: flag stale claims in a repo's docs by checking them against the code. Edits nothing.
+
+  doc-drift                         # IAC_REPO from the config, default doc set
+  doc-drift --repo PATH             # another repo
+  doc-drift FILE_OR_GLOB...         # only these docs (relative to the repo)
+  doc-drift --json
+
+Default doc set (DOC_DRIFT_GLOBS in the config overrides it, space separated):
+  *.md  docs/**/*.md  .github/**/*.md  **/*_ACCOUNT_INFO.md  **/README.md (outside .terraform)
+  minus DOC_DRIFT_EXCLUDE (default: CHANGELOG*.md *archive*.md) and the tracker file (TRACKER_FILE, default
+  WORK_STATUS.md): history is meant to mention old things. Docs given on the command line are always checked.
+
+Checks:
+  path       a repo path named in the text (backticks or a link) that doesn't exist; suggests a match with
+             other upper/lower case when there is one. Placeholders (<x>, {x}, $x, ...) and paths whose first
+             folder isn't in the repo (state keys, URLs, regexes) are skipped. Code blocks are skipped.
+  value      in HCL code blocks of the docs: `attr = "literal"` for a convention attribute (DOC_DRIFT_VALUE_ATTRS,
+             default: version required_version ca_cert_identifier volume_type region) whose value the code
+             never uses
+  backend    keys of a `backend "s3"` block in a doc that no backend block in the code uses (e.g. dynamodb_table)
+  tags       keys of a `default_tags` block in a doc that no provider in the code sets, and keys every provider
+             in the code sets but the doc's block lacks
+Each finding shows the doc line and what the code has. A finding is a hint to look, not proof: a doc can
+describe something on purpose (an example, a history note).
+
+Exit: 0 nothing found, 1 findings, 2 error (repo not found).
+"""
+import argparse
+import collections
+import fnmatch
+import glob
+import json
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from _cfg import cfg  # noqa: E402
+
+C = {"warn": "\033[33m", "dim": "\033[2m", "b": "\033[1m", "ok": "\033[32m", "0": "\033[0m"}
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+DEFAULT_GLOBS = "*.md docs/**/*.md .github/**/*.md **/*_ACCOUNT_INFO.md **/README.md"
+SKIP_DIRS = {".git", ".terraform", "node_modules", ".venv", "__pycache__"}
+PATH_EXT = (".md", ".tf", ".tfvars", ".yaml", ".yml", ".sh", ".rego", ".conf", ".py", ".hcl", ".json", ".txt")
+PLACEHOLDER = re.compile(r"[<>{}$]|\.\.\.|…|\bX\.Y|example|^https?:|^~|@")
+# Attributes whose value is a repo-wide convention (examples elsewhere in docs are expected to differ)
+DEFAULT_VALUE_ATTRS = "version required_version ca_cert_identifier volume_type region"
+DEFAULT_EXCLUDE = "CHANGELOG*.md *archive*.md"
+
+
+def die(msg):
+    print(f"doc-drift: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def walk(repo, exts):
+    for root, dirs, files in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        for f in files:
+            if f.endswith(exts):
+                yield os.path.join(root, f)
+
+
+def rel(repo, p):
+    return os.path.relpath(p, repo).replace(os.sep, "/")
+
+
+# ---------------------------------------------------------------- facts from the code
+def code_facts(repo):
+    vals = collections.defaultdict(set)    # attr -> literal values in .tf / .tfvars
+    backend_keys, providers = set(), []     # keys used in backend blocks; default_tags key sets
+    for p in walk(repo, (".tf", ".tfvars")):
+        try:
+            text = open(p, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        for m in re.finditer(r'^\s*([A-Za-z_][\w-]*)\s*=\s*"([^"]*)"', text, re.M):
+            vals[m[1]].add(m[2])
+        for b in blocks(text, r'backend\s+"s3"'):
+            backend_keys |= set(re.findall(r"^\s*(\w+)\s*=", b, re.M))
+        for b in blocks(text, r"default_tags"):
+            keys = set(re.findall(r"^\s*([A-Za-z_][\w-]*)\s*=", b, re.M)) - {"tags"}
+            if keys:
+                providers.append(keys)
+    return vals, backend_keys, providers
+
+
+def blocks(text, head):
+    """Bodies of `head { ... }` blocks (brace matched)."""
+    out = []
+    for m in re.finditer(head + r"\s*\{", text):
+        i, depth = m.end(), 1
+        while i < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            i += 1
+        out.append(text[m.end():i - 1])
+    return out
+
+
+# ---------------------------------------------------------------- docs
+def doc_files(repo, args):
+    pats = args or cfg.raw.get("DOC_DRIFT_GLOBS", DEFAULT_GLOBS).split()
+    excl = cfg.raw.get("DOC_DRIFT_EXCLUDE", DEFAULT_EXCLUDE).split()
+    tracker = cfg.get("TRACKER_FILE", os.path.join(repo, "WORK_STATUS.md")) if not args else None
+    out = []
+    for pat in pats:
+        for p in glob.glob(os.path.join(repo, pat), recursive=True):
+            r = rel(repo, p)
+            if args is None or not args:
+                if any(fnmatch.fnmatch(os.path.basename(r), x) or fnmatch.fnmatch(r, x) for x in excl):
+                    continue
+                if tracker and os.path.realpath(p) == os.path.realpath(tracker):
+                    continue
+            if os.path.isfile(p) and not (set(r.split("/")) & SKIP_DIRS):
+                out.append(os.path.realpath(p))
+    return sorted(set(out))
+
+
+def split_doc(text):
+    """-> [(line_no, line, in_code, lang)]"""
+    out, code, lang = [], False, ""
+    for n, line in enumerate(text.splitlines(), 1):
+        m = re.match(r"^\s*(```|~~~)\s*(\w*)", line)
+        if m:
+            code, lang = (not code, m[2].lower()) if not code else (False, "")
+            continue
+        out.append((n, line, code, lang))
+    return out
+
+
+def resolve_ci(repo, relpath):
+    """Path with other upper/lower case, if one exists."""
+    cur = repo
+    for seg in relpath.strip("/").split("/"):
+        try:
+            hit = next((e for e in os.listdir(cur) if e.lower() == seg.lower()), None)
+        except OSError:
+            return None
+        if not hit:
+            return None
+        cur = os.path.join(cur, hit)
+    return rel(repo, cur)
+
+
+def path_candidates(line):
+    for m in re.finditer(r"`([^`]+)`", line):
+        for w in m[1].split():
+            yield w, False
+    for m in re.finditer(r"\]\(([^)\s]+)\)", line):
+        yield m[1], True
+
+
+def check_paths(repo, doc, lines, top):
+    found = []
+    ddir = os.path.dirname(doc)
+    for n, line, code, _ in lines:
+        if code:
+            continue
+        for w, is_link in path_candidates(line):
+            w = re.sub(r"#.*$", "", w).rstrip(".,;:)")
+            w = re.sub(r":\d+(-\d+)?$", "", w)
+            if not w or PLACEHOLDER.search(w) or w.startswith(("/", "-")) or "=" in w:
+                continue
+            if "/" not in w and not w.endswith(PATH_EXT):
+                continue
+            bases = [ddir] if is_link else [repo, ddir]
+            first = w.lstrip("./").split("/")[0]
+            if not is_link and not w.startswith(".") and first.lower() not in top and "/" in w:
+                continue  # not a path in this repo (state key, bucket path, ...)
+            if not is_link and "/" not in w:
+                continue  # bare file name: too many false hits
+            ok = False
+            for b in bases:
+                full = os.path.normpath(os.path.join(b, w))
+                if ("*" in w and glob.glob(full, recursive=True)) or os.path.exists(full):
+                    ok = True
+                    break
+            if ok:
+                continue
+            target = os.path.normpath(os.path.join(bases[0], w))
+            if not target.startswith(repo):
+                continue
+            sugg = resolve_ci(repo, rel(repo, target)) if "*" not in w else None
+            found.append({"check": "path", "line": n, "text": w,
+                          "code": f"exists as {sugg}" if sugg else "not found"})
+    return found
+
+
+VALUE_ATTRS = set(cfg.raw.get("DOC_DRIFT_VALUE_ATTRS", DEFAULT_VALUE_ATTRS).split())
+
+
+def check_hcl(lines, vals, backend_keys, providers):
+    found = []
+    hcl = [(n, l) for n, l, code, lang in lines if code and lang in ("hcl", "terraform", "tf", "")]
+    # values
+    for n, l in hcl:
+        m = re.match(r'^\s*([A-Za-z_][\w-]*)\s*=\s*"([^"]*)"', l)
+        if not m or m[1] not in VALUE_ATTRS or PLACEHOLDER.search(m[2]) or not m[2]:
+            continue
+        code = vals.get(m[1])
+        if code and m[2] not in code:
+            found.append({"check": "value", "line": n, "text": f'{m[1]} = "{m[2]}"',
+                          "code": "code has " + ", ".join(f'"{v}"' for v in sorted(code))})
+    # blocks: rebuild the hcl text with line numbers to find backend / default_tags blocks
+    text = "\n".join(l for _, l in hcl)
+    nums = [n for n, _ in hcl]
+
+    def line_of(sub):
+        i = text.find(sub)
+        return nums[text[:i].count("\n")] if i >= 0 and nums else None
+    for b in blocks(text, r'backend\s+"s3"'):
+        extra = sorted(set(re.findall(r"^\s*(\w+)\s*=", b, re.M)) - backend_keys)
+        if extra and backend_keys:
+            found.append({"check": "backend", "line": line_of(b), "text": "backend \"s3\" keys " + ", ".join(extra),
+                          "code": "no backend in the code uses them; code uses " + ", ".join(sorted(backend_keys))})
+    if providers:
+        union, common = set().union(*providers), set.intersection(*providers)
+        for b in blocks(text, r"default_tags"):
+            keys = set(re.findall(r"^\s*([A-Za-z_][\w-]*)\s*=", b, re.M)) - {"tags"}
+            extra, missing = sorted(keys - union), sorted(common - keys)
+            if extra or missing:
+                found.append({"check": "tags", "line": line_of(b),
+                              "text": "default_tags " + ", ".join(f"+{k}" for k in extra) + (" " if extra and missing else "")
+                              + ", ".join(f"-{k}" for k in missing),
+                              "code": ("+ = no provider in the code sets it" if extra else "")
+                              + ("; " if extra and missing else "") + ("- = every provider in the code sets it" if missing else "")})
+    return found
+
+
+# ---------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("docs", nargs="*", help="docs or globs, relative to the repo (default: the doc set)")
+    ap.add_argument("--repo", default=None)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    repo = os.path.realpath(os.path.expanduser(a.repo or cfg.repo))
+    if not os.path.isdir(repo):
+        die(f"{repo}: not a folder")
+    top = {e.lower() for e in os.listdir(repo)}
+    vals, backend_keys, providers = code_facts(repo)
+    docs = doc_files(repo, a.docs)
+    if not docs:
+        die("no docs matched")
+
+    report = []
+    for d in docs:
+        try:
+            lines = split_doc(open(d, encoding="utf-8", errors="replace").read())
+        except OSError as e:
+            die(f"{d}: {e}")
+        f = check_paths(repo, d, lines, top) + check_hcl(lines, vals, backend_keys, providers)
+        if f:
+            report.append({"doc": rel(repo, d), "findings": sorted(f, key=lambda x: x["line"] or 0)})
+    total = sum(len(r["findings"]) for r in report)
+
+    if a.json:
+        print(json.dumps({"repo": repo, "docs_checked": len(docs), "findings": total, "report": report}, indent=2))
+        return 1 if total else 0
+    print(f"{C['b']}doc-drift{C['0']} {C['dim']}{repo} · {len(docs)} doc(s) checked · {total} finding(s){C['0']}")
+    for r in report:
+        print(f"\n{C['b']}{r['doc']}{C['0']}")
+        for x in r["findings"]:
+            print(f"  {C['dim']}{x['line'] or '?':>4}{C['0']} {C['warn']}{x['check']:<7}{C['0']} {x['text'][:90]}  "
+                  f"{C['dim']}→ {x['code'][:110]}{C['0']}")
+    if not total:
+        print(f"  {C['ok']}✓ nothing found{C['0']}")
+    return 1 if total else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+ 
