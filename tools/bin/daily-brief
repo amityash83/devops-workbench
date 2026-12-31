@@ -18,6 +18,10 @@ AWS per env (profile, cluster and region from ~/.config/workbench/config.env):
 Git (repo given by --repo, default IAC_REPO from the config):
   * remote branches not merged into origin/main, active in --branch-days (default 21):
     PR number (if any), ahead/behind, conflicts with main
+  * apply freeze: a rule in the apply skip file on origin/main (APPLY_SKIP_FILE, default
+    .github/terraform-apply-skip.conf) that blocks a whole environment (matches any stack under its LIVE_DIR):
+    since when, the reason, and that env's stacks changed on main since (to apply when the freeze ends).
+    Shown at the top as info: a standing freeze doesn't change the exit code
 GitHub (token: GH_TOKEN / GITHUB_TOKEN, else GITHUB_TOKEN_FILE (mode 600), else the GitHub CLI login;
 read-only is enough):
   * open PRs: author, draft, review requested from you, failing / running checks
@@ -75,6 +79,7 @@ def tlocal(t):
 def chunks(xs, n):
     for i in range(0, len(xs), n):
         yield xs[i:i + n]
+
 
 
 # ---------------------------------------------------------------- AWS
@@ -318,10 +323,66 @@ def git_part(repo, branch_days):
         out["summary"]["open_branches"] = len(out["items"])
         head = git(repo, "log", "-1", "--format=%h %cs %s", "origin/main").stdout.strip()
         out["summary"]["main"] = head
+        out["freeze"] = freeze_part(repo)
     except (RuntimeError, OSError) as e:
         m = re.search(r"IP allow list enabled,\s+and\s+([\d.]+)", str(e))
         out["error"] = (f"git fetch: GitHub IP allow list blocks this machine ({m[1]}) — connect the VPN / allowed network"
                         if m else str(e))
+    return out
+
+
+def changed_stacks(repo, since, live):
+    """Stacks under `live` (dirs with an s3 backend on origin/main) changed since commit `since`: a file in the
+    stack, or a module it calls by local path (directly or through other modules)."""
+    changed = [f for f in git(repo, "diff", "--name-only", f"{since}..origin/main", check=False).stdout.splitlines() if f]
+    if not changed:
+        return []
+    grep = lambda *a: git(repo, "grep", "-n", "-E", *a, "origin/main", "--", "*.tf", check=False).stdout.splitlines()
+    calls = {}  # dir -> local module dirs it calls
+    for l in grep(r'^\s*source\s*=\s*"\.\.?/'):
+        m = re.match(r'origin/main:(.+?):\d+:\s*source\s*=\s*"([^"]+)"', l)
+        if m:
+            d = os.path.dirname(m[1])
+            calls.setdefault(d, set()).add(os.path.normpath(os.path.join(d, m[2])).replace(os.sep, "/"))
+    roots = {os.path.dirname(re.match(r"origin/main:(.+?):\d+:", l)[1]) for l in grep(r'backend\s+"s3"')}
+    roots = {r for r in roots if r.startswith(live + "/")}
+    memo = {}
+
+    def hit(d, seen=()):
+        if d not in memo:
+            memo[d] = any(f.startswith(d + "/") for f in changed) or \
+                any(t not in seen and hit(t, seen + (d,)) for t in calls.get(d, ()))
+        return memo[d]
+    return sorted(r[len(live) + 1:] for r in roots if hit(r))
+
+
+def freeze_part(repo):
+    """Rules in the apply skip file that block a whole env -> [{env, rule, reason, since, changed_stacks}]."""
+    path = cfg.get("APPLY_SKIP_FILE", ".github/terraform-apply-skip.conf")
+    r = git(repo, "show", f"origin/main:{path}", check=False)
+    if r.returncode:
+        return []
+    out = []
+    for raw in r.stdout.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        rule, _, reason = line.partition(" ")
+        try:
+            rx = re.compile(rule)
+        except re.error:
+            continue
+        for env in ENVS:
+            live = cfg.raw.get(f"LIVE_DIR_{env}")
+            # a whole-env rule matches a made-up stack path under the env (no stack-specific word in it)
+            if not live or not rx.search(f"{live.strip('/')}/zz-any/zz-stack"):
+                continue
+            add = git(repo, "log", "-1", "--format=%H%x09%cs", f"-S{raw.rstrip()}", "origin/main", "--", path,
+                      check=False).stdout.strip()
+            sha, _, since = add.partition("\t")
+            stacks = changed_stacks(repo, sha, live.strip("/")) if sha else []
+            out.append({"env": env, "rule": rule, "reason": reason.strip(), "since": since or None,
+                        "changed_stacks": sorted(stacks)})
     return out
 
 
@@ -508,6 +569,16 @@ def main():
 
     mark = {"bad": C["bad"] + "✗", "warn": C["warn"] + "!", "info": "•", "dim": C["dim"] + "·"}
     print(f"{C['b']}Daily brief{C['0']} — {res['generated']} {TZL}, window {a.since}")
+    for f in (res["git"] or {}).get("freeze") or []:
+        days = (dt.date.today() - dt.date.fromisoformat(f["since"])).days if f["since"] else None
+        st = f["changed_stacks"]
+        print(f"{C['warn']}❄ {f['env']} apply freeze{C['0']}"
+              + (f" since {f['since']} ({days} d)" if f["since"] else "")
+              + f": CI doesn't apply {f['env']} (skip rule `{f['rule']}`). "
+              + (f"{len(st)} {f['env']} stack(s) changed on main since, to apply when it ends: "
+                 + ", ".join(st[:6]) + (f" … +{len(st) - 6}" if len(st) > 6 else "") if st else
+                 f"No {f['env']} stack changed on main since.")
+              + (f"\n  {C['dim']}{f['reason'][:200]}{C['0']}" if f["reason"] else ""))
     for r in res["aws"]:
         summ = "; ".join(f"{k} {v}" for k, v in r["summary"].items())
         print(f"\n{C['b']}{r['env']}{C['0']}  {C['dim']}{summ}{C['0']}")

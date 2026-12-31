@@ -31,6 +31,8 @@ ECS host AMI (new release available / hosts not rolled to the launch template);
 remote branches not merged into main (PR number, ahead/behind, conflicts); and, if a GitHub token is set
 (GH_TOKEN/GITHUB_TOKEN or `GITHUB_TOKEN_FILE` in config.env), open PRs and the open drift issue.
 A "GitHub IP allow list blocks this machine" line means git/GitHub was not checked (off the allowed network): say so in one line.
+A "❄ <env> apply freeze" line at the top means CI doesn't apply that env (change freeze): put it first under
+**Health** as one line, with the stacks waiting for the freeze to end; don't suggest applying them.
 
 For anything it flags as ✗ in staging/preprod/prod, dig one level with `svc-health <env> <svc> --since 24h`
 (and `svc-logs <env> <svc> --errors --since 24h` for dev/staging only) to give the likely cause in one line.
@@ -90,3 +92,4 @@ drift issue (label/title "drift") — new drifted stacks only.
 Scheduled runs (CronCreate) live only in the current Claude session and expire after 30 days. If asked to
 schedule: use the time in context → Morning brief (default weekdays ~09:05 local, `5 9 * * 1-5`), prompt
 "Run the morning brief", and tell the user it stops when the session closes.
+ 
