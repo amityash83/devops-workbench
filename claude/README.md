@@ -31,13 +31,14 @@ The skills are generic. Every org-specific fact (hosts, Jira site and IDs, repo 
 ## Agents
 
 Subagents run in their own context on a cheaper model (`model: sonnet`) and return only a short answer, so long
-plan and log output stays out of the main session. Read-only by instruction; the user-level deny rules and the
+plan and log output stays out of the main session. plan-reviewer and aws-investigator are read-only by instruction; routine-pr edits the clone on a new branch but never commits. The user-level deny rules and the
 Bash guard hook apply to them too. They read `context.md` (General: product scope, lower vs higher envs).
 
 | Agent | Use it for | Answer |
 |---|---|---|
 | `plan-reviewer` | "plan these stacks", "what would this change in preprod", before a change window | ≤15 lines: verdict SAFE / REVIEW / BLOCK, per stack +/~/-, destroys and replaces named, SG/IAM/network watch list, apply order |
 | `aws-investigator` | unhealthy/restarting service, failed deploy, job not running, "is X live in env Y" | ≤12 lines: cause, evidence, next step, confidence |
+| `routine-pr` | small infra PRs: uncomment an observability entry, priority row, secret shell, tfvars value to the next env, pinned module bump | branch from origin/main + change + offline checks + read-only plan; returns commit/push commands, PR title and body. **Changes files in the clone** (new branch); never commits or pushes. Refuses module changes, new stacks, destroys, frozen envs |
 
 Windows without symlinks: copy `agents/*.md` to `~/.claude/agents/` after editing (as for the skills).
 
@@ -59,3 +60,4 @@ ls -la ~/.claude/skills ~/.claude/agents ~/.claude/commands
 - **Nothing org-specific and no secrets in these files**: no account IDs, hostnames, repo or product names,
   Jira IDs. Put them in `context.md` or `config.env` and refer to the section or key.
 - `~/.claude/skills/synced/` holds Anthropic's built-in skills. It is managed by Claude and does not belong here.
+ 
